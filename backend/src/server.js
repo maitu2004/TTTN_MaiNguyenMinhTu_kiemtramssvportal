@@ -14,19 +14,33 @@ const { getPool, checkConnection, closePool } = require('./config/database');
 const app = express();
 const PORT = process.env.PORT || 5000;
 
+// Tin cậy reverse proxy khi deploy cloud (Vercel / Render / Railway)
+app.set('trust proxy', 1);
+
 // ─── Bảo mật cơ bản ───────────────────────────────────────────────────────────
 app.use(helmet());
 
 // ─── CORS ─────────────────────────────────────────────────────────────────────
+const envOrigins = (process.env.CLIENT_URL || 'http://localhost:5173')
+  .split(',')
+  .map((url) => url.trim().replace(/\/+$/, ''))
+  .filter(Boolean);
+
 const allowedOrigins = [
-  process.env.CLIENT_URL || 'http://localhost:5173',
+  ...envOrigins,
   'http://localhost:3000',
   'http://127.0.0.1:5173',
 ];
 
 app.use(cors({
   origin: (origin, callback) => {
-    if (!origin || allowedOrigins.includes(origin) || /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) {
+    const normalizedOrigin = origin ? origin.replace(/\/+$/, '') : '';
+    const isLocalhost = /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(normalizedOrigin);
+    const isVercelPreview =
+      process.env.ALLOW_VERCEL_PREVIEWS === 'true' &&
+      /^https:\/\/[a-z0-9-]+\.vercel\.app$/i.test(normalizedOrigin);
+
+    if (!origin || allowedOrigins.includes(normalizedOrigin) || isLocalhost || isVercelPreview) {
       callback(null, true);
     } else {
       callback(new Error('CORS: Origin không được phép: ' + origin));
@@ -131,4 +145,8 @@ async function start() {
   process.on('SIGTERM', () => shutdown('SIGTERM'));
 }
 
-start();
+if (!process.env.VERCEL) {
+  start();
+}
+
+module.exports = app;

@@ -59,7 +59,13 @@ let pool = null;
  * Lấy connection pool (singleton)
  */
 async function getPool() {
-  if (pool) return pool;
+  if (pool && pool.connected) return pool;
+  if (pool && !pool.connected) {
+    try {
+      await pool.close();
+    } catch { /* ignore */ }
+    pool = null;
+  }
 
   const config = buildConfig();
   try {
