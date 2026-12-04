@@ -26,8 +26,14 @@ const envOrigins = (process.env.CLIENT_URL || 'http://localhost:5173')
   .map((url) => url.trim().replace(/\/+$/, ''))
   .filter(Boolean);
 
+const vercelOrigins = [
+  process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : null,
+  process.env.VERCEL_PROJECT_PRODUCTION_URL ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}` : null,
+].filter(Boolean);
+
 const allowedOrigins = [
   ...envOrigins,
+  ...vercelOrigins,
   'http://localhost:3000',
   'http://127.0.0.1:5173',
 ];

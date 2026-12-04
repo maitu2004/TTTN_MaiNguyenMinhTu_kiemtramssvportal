@@ -59,6 +59,13 @@ let pool = null;
  * Lấy connection pool (singleton)
  */
 async function getPool() {
+  if (process.env.VERCEL) {
+    const srv = (process.env.DB_SERVER || '').trim().toLowerCase();
+    if (!srv || srv === 'localhost' || srv === '127.0.0.1') {
+      throw new Error('Chưa cấu hình DB_SERVER (SQL Server trực tuyến) trong Environment Variables trên Vercel.');
+    }
+  }
+
   if (pool && pool.connected) return pool;
   if (pool && !pool.connected) {
     try {
