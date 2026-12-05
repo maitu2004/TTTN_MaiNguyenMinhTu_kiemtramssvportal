@@ -94,13 +94,15 @@ app.use('/api/admin', adminRoutes);
 
 // ─── Health check ─────────────────────────────────────────────────────────────
 app.get('/api/health', async (req, res) => {
-  const dbOk = await checkConnection();
+  const dbCheck = await checkConnection();
+  const dbOk = Boolean(dbCheck?.ok);
   const status = dbOk ? 200 : 503;
 
   return res.status(status).json({
     success: dbOk,
     message: dbOk ? 'Server đang hoạt động bình thường.' : 'Không thể kết nối database.',
     database: dbOk ? 'connected' : 'disconnected',
+    ...(dbOk ? {} : { detail: dbCheck?.error || 'Unknown database error' }),
     environment: process.env.NODE_ENV || 'development',
     timestamp: new Date().toISOString(),
     version: '1.0.0',

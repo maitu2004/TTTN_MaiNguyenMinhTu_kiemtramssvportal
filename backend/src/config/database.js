@@ -122,10 +122,10 @@ async function checkConnection() {
   try {
     const p = await getPool();
     await p.query('SELECT 1 AS ok');
-    return true;
+    return { ok: true, error: null };
   } catch (err) {
     console.error('❌ Lỗi kiểm tra kết nối MySQL:', err.message);
-    return false;
+    return { ok: false, error: err.message };
   }
 }
 
