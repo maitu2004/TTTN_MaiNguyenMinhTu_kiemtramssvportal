@@ -1,99 +1,118 @@
 /**
- * Cấu hình kết nối SQL Server
- * Hỗ trợ cả Windows Authentication và SQL Server Authentication
+ * Cấu hình kết nối MySQL / TiDB Cloud / Aiven MySQL
+ * Hỗ trợ chuỗi kết nối DATABASE_URL hoặc các biến DB_SERVER, DB_PORT, DB_USER, DB_PASSWORD, DB_DATABASE
  */
-const sql = require('mssql');
+const mysql = require('mysql2/promise');
 require('dotenv').config();
+const { ensureDatabaseReady } = require('./initDb');
 
-/**
- * Xây dựng config kết nối từ biến môi trường
- */
 function buildConfig() {
-  let server = process.env.DB_SERVER || 'localhost';
-  let instanceName = process.env.DB_INSTANCE;
+  const connectionUrl = process.env.DATABASE_URL || process.env.MYSQL_URL;
+  if (connectionUrl) {
+    const parsed = new URL(connectionUrl);
+    const host = parsed.hostname;
+    const isLocal = host === 'localhost' || host === '127.0.0.1';
+    const useSsl =
+      process.env.DB_SSL === 'true' ||
+      process.env.DB_ENCRYPT === 'true' ||
+      parsed.searchParams.get('ssl') === 'true' ||
+      parsed.searchParams.has('sslaccept') ||
+      !isLocal;
 
-  if (server.includes('\\')) {
-    const parts = server.split('\\');
-    server = parts[0];
-    instanceName = parts[1];
+    return {
+      host,
+      port: parsed.port ? parseInt(parsed.port) : 3306,
+      user: decodeURIComponent(parsed.username),
+      password: decodeURIComponent(parsed.password),
+      database: parsed.pathname.replace(/^\//, '') || process.env.DB_DATABASE || 'StudentLookupDB',
+      waitForConnections: true,
+      connectionLimit: parseInt(process.env.DB_POOL_MAX) || 10,
+      queueLimit: 0,
+      connectTimeout: parseInt(process.env.DB_CONNECTION_TIMEOUT) || 30000,
+      charset: 'utf8mb4',
+      ...(useSsl
+        ? {
+            ssl: {
+              minVersion: 'TLSv1.2',
+              rejectUnauthorized: process.env.DB_TRUST_SERVER_CERTIFICATE === 'false',
+            },
+          }
+        : {}),
+    };
   }
 
-  const config = {
-    server,
+  const host = process.env.DB_HOST || process.env.DB_SERVER || 'localhost';
+  const isLocal = host === 'localhost' || host === '127.0.0.1';
+  const useSsl =
+    process.env.DB_SSL === 'true' ||
+    process.env.DB_ENCRYPT === 'true' ||
+    (!isLocal && process.env.DB_SSL !== 'false');
+
+  return {
+    host,
+    port: parseInt(process.env.DB_PORT) || 3306,
+    user: process.env.DB_USER || 'root',
+    password: process.env.DB_PASSWORD || '',
     database: process.env.DB_DATABASE || 'StudentLookupDB',
-    options: {
-      encrypt: process.env.DB_ENCRYPT === 'true',
-      trustServerCertificate: process.env.DB_TRUST_SERVER_CERTIFICATE !== 'false',
-      enableArithAbort: true,
-      ...(instanceName ? { instanceName } : {}),
-    },
-    connectionTimeout: parseInt(process.env.DB_CONNECTION_TIMEOUT) || 30000,
-    requestTimeout: parseInt(process.env.DB_REQUEST_TIMEOUT) || 30000,
-    pool: {
-      max: 10,
-      min: 0,
-      idleTimeoutMillis: 30000,
-    },
+    waitForConnections: true,
+    connectionLimit: parseInt(process.env.DB_POOL_MAX) || 10,
+    queueLimit: 0,
+    connectTimeout: parseInt(process.env.DB_CONNECTION_TIMEOUT) || 30000,
+    charset: 'utf8mb4',
+    ...(useSsl
+      ? {
+          ssl: {
+            minVersion: 'TLSv1.2',
+            rejectUnauthorized: process.env.DB_TRUST_SERVER_CERTIFICATE === 'false',
+          },
+        }
+      : {}),
   };
-
-  // Nếu có DB_USER và DB_PASSWORD → dùng SQL Server Authentication
-  if (process.env.DB_USER && process.env.DB_PASSWORD &&
-      process.env.DB_USER.trim() !== '' && process.env.DB_PASSWORD.trim() !== '') {
-    config.user = process.env.DB_USER;
-    config.password = process.env.DB_PASSWORD;
-    if (process.env.DB_PORT) {
-      config.port = parseInt(process.env.DB_PORT);
-    }
-  } else {
-    // Windows Authentication (Integrated Security)
-    config.options.trustedConnection = true;
-    config.options.integratedSecurity = true;
-  }
-
-  return config;
 }
 
 let pool = null;
+let initPromise = null;
 
 /**
- * Lấy connection pool (singleton)
+ * Lấy MySQL connection pool (singleton) và tự động khởi tạo schema nếu DB còn trống
  */
 async function getPool() {
-  if (process.env.VERCEL) {
-    const srv = (process.env.DB_SERVER || '').trim().toLowerCase();
+  if (process.env.VERCEL && !process.env.DATABASE_URL && !process.env.MYSQL_URL) {
+    const srv = (process.env.DB_HOST || process.env.DB_SERVER || '').trim().toLowerCase();
     if (!srv || srv === 'localhost' || srv === '127.0.0.1') {
-      throw new Error('Chưa cấu hình DB_SERVER (SQL Server trực tuyến) trong Environment Variables trên Vercel.');
+      throw new Error('Chưa cấu hình DATABASE_URL hoặc DB_SERVER (MySQL/TiDB trực tuyến) trong Environment Variables trên Vercel.');
     }
   }
 
-  if (pool && pool.connected) return pool;
-  if (pool && !pool.connected) {
-    try {
-      await pool.close();
-    } catch { /* ignore */ }
-    pool = null;
+  if (!pool) {
+    const config = buildConfig();
+    pool = mysql.createPool(config);
   }
 
-  const config = buildConfig();
-  try {
-    pool = await sql.connect(config);
-    console.log('✅ Kết nối SQL Server thành công!');
-    console.log(`   Server: ${config.server}`);
-    console.log(`   Database: ${config.database}`);
-    console.log(`   Auth: ${config.user ? 'SQL Server Authentication' : 'Windows Authentication'}`);
-
-    pool.on('error', (err) => {
-      console.error('❌ Lỗi pool kết nối:', err.message);
-      pool = null;
-    });
-
-    return pool;
-  } catch (err) {
-    pool = null;
-    console.error('❌ Không thể kết nối SQL Server:', err.message);
-    console.error('   Kiểm tra lại .env và SQL Server đang chạy.');
-    throw err;
+  if (!initPromise) {
+    initPromise = (async () => {
+      try {
+        await pool.query('SELECT 1 AS ok');
+        await ensureDatabaseReady(pool);
+        console.log('✅ Kết nối MySQL thành công!');
+      } catch (err) {
+        initPromise = null;
+        throw err;
+      }
+    })();
   }
+
+  await initPromise;
+  return pool;
+}
+
+/**
+ * Thực thi truy vấn SQL có tham số (?)
+ */
+async function query(sqlText, params = []) {
+  const p = await getPool();
+  const [rows] = await p.query(sqlText, params);
+  return rows;
 }
 
 /**
@@ -102,22 +121,24 @@ async function getPool() {
 async function checkConnection() {
   try {
     const p = await getPool();
-    await p.request().query('SELECT 1 AS ok');
+    await p.query('SELECT 1 AS ok');
     return true;
-  } catch {
+  } catch (err) {
+    console.error('❌ Lỗi kiểm tra kết nối MySQL:', err.message);
     return false;
   }
 }
 
 /**
- * Đóng tất cả kết nối (dùng khi tắt server)
+ * Đóng pool kết nối (dùng khi tắt server)
  */
 async function closePool() {
   if (pool) {
-    await pool.close();
+    await pool.end();
     pool = null;
+    initPromise = null;
     console.log('Database pool đã đóng.');
   }
 }
 
-module.exports = { getPool, checkConnection, closePool, sql };
+module.exports = { getPool, query, checkConnection, closePool };

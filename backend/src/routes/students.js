@@ -1,5 +1,5 @@
 /**
- * Routes tra cứu sinh viên
+ * Routes tra cứu sinh viên (truy vấn SELECT trực tiếp, phân trang LIMIT ? OFFSET ?)
  * GET /api/students          - Tìm kiếm danh sách (có phân trang)
  * GET /api/students/:id      - Xem chi tiết theo MSSV
  * POST /api/students         - Thêm sinh viên mới (Admin/Staff)
@@ -8,8 +8,8 @@
  */
 const express = require('express');
 const router = express.Router();
-const { body, query, param, validationResult } = require('express-validator');
-const { getPool, sql } = require('../config/database');
+const { body, validationResult } = require('express-validator');
+const { query } = require('../config/database');
 const { authenticate, authorize, optionalAuth } = require('../middleware/auth');
 
 // ─── GET /api/students ────────────────────────────────────────────────────────
@@ -30,43 +30,84 @@ router.get('/', optionalAuth, async (req, res) => {
 
   const pageNum = Math.max(1, parseInt(page) || 1);
   const size = Math.min(100, Math.max(1, parseInt(pageSize) || 20));
+  const offset = (pageNum - 1) * size;
 
-  const allowedSortBy = ['StudentId', 'FullName', 'UpdatedAt'];
-  const allowedSortDir = ['ASC', 'DESC'];
-  const safeSortBy = allowedSortBy.includes(sortBy) ? sortBy : 'StudentId';
-  const safeSortDir = allowedSortDir.includes(sortDir.toUpperCase()) ? sortDir.toUpperCase() : 'ASC';
+  const sortColumns = {
+    StudentId: 's.StudentId',
+    FullName: 's.FullName',
+    UpdatedAt: 's.UpdatedAt',
+  };
+  const safeSortCol = sortColumns[sortBy] || 's.StudentId';
+  const safeSortDir = String(sortDir).toUpperCase() === 'DESC' ? 'DESC' : 'ASC';
+
+  const conditions = [];
+  const params = [];
+
+  if (search && search.trim()) {
+    const keyword = `%${search.trim()}%`;
+    conditions.push('(s.StudentId LIKE ? OR s.FullName LIKE ? OR s.Email LIKE ?)');
+    params.push(keyword, keyword, keyword);
+  }
+  if (facultyId) {
+    conditions.push('f.FacultyId = ?');
+    params.push(parseInt(facultyId));
+  }
+  if (majorId) {
+    conditions.push('s.MajorId = ?');
+    params.push(parseInt(majorId));
+  }
+  if (classId) {
+    conditions.push('s.ClassId = ?');
+    params.push(parseInt(classId));
+  }
+  if (academicStatus) {
+    conditions.push('s.AcademicStatus = ?');
+    params.push(academicStatus);
+  }
+  if (enrollmentYear) {
+    conditions.push('s.EnrollmentYear = ?');
+    params.push(parseInt(enrollmentYear));
+  }
+
+  const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+  const fromClause = `
+    FROM Students s
+    LEFT JOIN Classes c ON s.ClassId = c.ClassId
+    LEFT JOIN Majors m ON s.MajorId = m.MajorId
+    LEFT JOIN Faculties f ON m.FacultyId = f.FacultyId
+  `;
 
   try {
-    const pool = await getPool();
-    const request = pool.request();
-
-    request.input('SearchTerm', sql.NVarChar(200), search.trim() || null);
-    request.input('FacultyId', sql.Int, facultyId ? parseInt(facultyId) : null);
-    request.input('MajorId', sql.Int, majorId ? parseInt(majorId) : null);
-    request.input('ClassId', sql.Int, classId ? parseInt(classId) : null);
-    request.input('AcademicStatus', sql.NVarChar(50), academicStatus || null);
-    request.input('EnrollmentYear', sql.Int, enrollmentYear ? parseInt(enrollmentYear) : null);
-    request.input('PageNumber', sql.Int, pageNum);
-    request.input('PageSize', sql.Int, size);
-    request.input('SortBy', sql.NVarChar(50), safeSortBy);
-    request.input('SortDir', sql.NVarChar(4), safeSortDir);
-    request.output('TotalCount', sql.Int);
-
-    const result = await request.execute('sp_SearchStudents');
-
-    const totalCount = request.parameters['TotalCount'].value || 0;
+    const countRows = await query(
+      `SELECT COUNT(*) AS totalCount ${fromClause} ${whereClause}`,
+      params
+    );
+    const totalCount = Number(countRows[0]?.totalCount || 0);
     const totalPages = Math.ceil(totalCount / size);
+
+    const rows = await query(
+      `SELECT
+        s.StudentId, s.FullName, s.Email, s.Phone, s.Gender,
+        s.AcademicStatus, s.EnrollmentYear, s.EducationType, s.GPA,
+        s.AvatarUrl, s.UpdatedAt,
+        c.ClassName,
+        m.MajorName, m.MajorId,
+        f.FacultyName, f.FacultyId
+       ${fromClause}
+       ${whereClause}
+       ORDER BY ${safeSortCol} ${safeSortDir}, s.StudentId ASC
+       LIMIT ? OFFSET ?`,
+      [...params, size, offset]
+    );
 
     const isStaffOrAdmin = req.user && (req.user.role === 'Admin' || req.user.role === 'Staff');
     const currentStudentId = req.user?.studentId;
 
-    // Lọc dữ liệu theo quyền xem
-    const sanitizedData = result.recordset.map(s => {
+    const sanitizedData = rows.map(s => {
       const isSelf = currentStudentId && s.StudentId === currentStudentId;
       if (isStaffOrAdmin || isSelf) {
         return { ...s, isRestricted: false };
       }
-      // Sinh viên khác hoặc chưa đăng nhập: chỉ xem mã số, họ tên và tình trạng học
       return {
         StudentId: s.StudentId,
         FullName: s.FullName,
@@ -94,40 +135,35 @@ router.get('/', optionalAuth, async (req, res) => {
 });
 
 // ─── GET /api/students/:id ────────────────────────────────────────────────────
-// Chi tiết sinh viên: Sinh viên chỉ xem chi tiết của mình, người khác chỉ xem MSSV, Tên, Trạng thái
 router.get('/:id', optionalAuth, async (req, res) => {
   const { id } = req.params;
 
   try {
-    const pool = await getPool();
-    const result = await pool.request()
-      .input('studentId', sql.NVarChar(20), id.trim())
-      .query(`
-        SELECT
-          s.StudentId, s.FullName, s.DateOfBirth, s.Gender,
-          s.Email, s.Phone, s.EnrollmentYear, s.EducationType,
-          s.AcademicStatus, s.GPA, s.AvatarUrl, s.Address,
-          s.CreatedAt, s.UpdatedAt,
-          c.ClassId, c.ClassName,
-          m.MajorId, m.MajorName, m.MajorCode,
-          f.FacultyId, f.FacultyName, f.FacultyCode
-        FROM Students s
-        LEFT JOIN Classes c ON s.ClassId = c.ClassId
-        LEFT JOIN Majors m ON s.MajorId = m.MajorId
-        LEFT JOIN Faculties f ON m.FacultyId = f.FacultyId
-        WHERE s.StudentId = @studentId
-      `);
+    const rows = await query(
+      `SELECT
+        s.StudentId, s.FullName, s.DateOfBirth, s.Gender,
+        s.Email, s.Phone, s.EnrollmentYear, s.EducationType,
+        s.AcademicStatus, s.GPA, s.AvatarUrl, s.Address,
+        s.CreatedAt, s.UpdatedAt,
+        c.ClassId, c.ClassName,
+        m.MajorId, m.MajorName, m.MajorCode,
+        f.FacultyId, f.FacultyName, f.FacultyCode
+      FROM Students s
+      LEFT JOIN Classes c ON s.ClassId = c.ClassId
+      LEFT JOIN Majors m ON s.MajorId = m.MajorId
+      LEFT JOIN Faculties f ON m.FacultyId = f.FacultyId
+      WHERE s.StudentId = ?`,
+      [id.trim()]
+    );
 
-    if (result.recordset.length === 0) {
+    if (rows.length === 0) {
       return res.status(404).json({ success: false, message: `Không tìm thấy sinh viên với MSSV: ${id}` });
     }
 
-    const student = result.recordset[0];
+    const student = rows[0];
     const isStaffOrAdmin = req.user && (req.user.role === 'Admin' || req.user.role === 'Staff');
     const isSelf = req.user && req.user.role === 'Student' && req.user.studentId === student.StudentId;
 
-    // Nếu không phải Staff/Admin và không phải chính sinh viên đó:
-    // CHỈ trả về: Mã số, Tên và Tình trạng học
     if (!isStaffOrAdmin && !isSelf) {
       return res.json({
         success: true,
@@ -136,17 +172,16 @@ router.get('/:id', optionalAuth, async (req, res) => {
           FullName: student.FullName,
           AcademicStatus: student.AcademicStatus,
           isRestricted: true,
-        }
+        },
       });
     }
 
-    // Nếu là chính sinh viên đó hoặc Staff/Admin: trả về đầy đủ
     return res.json({
       success: true,
       data: {
         ...student,
         isRestricted: false,
-      }
+      },
     });
   } catch (err) {
     console.error('Lỗi lấy thông tin sinh viên:', err.message);
@@ -169,56 +204,47 @@ router.post('/', authenticate, authorize('Admin', 'Staff'), [
 
   const {
     studentId, fullName, dateOfBirth, gender, email, phone,
-    classId, majorId, enrollmentYear, educationType, academicStatus, gpa, avatarUrl, address
+    classId, majorId, enrollmentYear, educationType, academicStatus, gpa, avatarUrl, address,
   } = req.body;
 
   try {
-    const pool = await getPool();
-
-    // Kiểm tra trùng MSSV
-    const existing = await pool.request()
-      .input('studentId', sql.NVarChar(20), studentId)
-      .query('SELECT StudentId FROM Students WHERE StudentId = @studentId');
-
-    if (existing.recordset.length > 0) {
+    const existing = await query('SELECT StudentId FROM Students WHERE StudentId = ?', [studentId.trim()]);
+    if (existing.length > 0) {
       return res.status(409).json({ success: false, message: `MSSV ${studentId} đã tồn tại.` });
     }
 
-    await pool.request()
-      .input('studentId', sql.NVarChar(20), studentId)
-      .input('fullName', sql.NVarChar(150), fullName)
-      .input('dateOfBirth', sql.Date, dateOfBirth || null)
-      .input('gender', sql.NVarChar(10), gender || 'Khác')
-      .input('email', sql.NVarChar(150), email)
-      .input('phone', sql.NVarChar(20), phone || null)
-      .input('classId', sql.Int, classId ? parseInt(classId) : null)
-      .input('majorId', sql.Int, majorId ? parseInt(majorId) : null)
-      .input('enrollmentYear', sql.Int, parseInt(enrollmentYear))
-      .input('educationType', sql.NVarChar(50), educationType || 'Chính quy')
-      .input('academicStatus', sql.NVarChar(50), academicStatus || 'Đang học')
-      .input('gpa', sql.Decimal(4, 2), gpa != null ? parseFloat(gpa) : null)
-      .input('avatarUrl', sql.NVarChar(500), avatarUrl || null)
-      .input('address', sql.NVarChar(500), address || null)
-      .query(`
-        INSERT INTO Students (StudentId, FullName, DateOfBirth, Gender, Email, Phone,
-          ClassId, MajorId, EnrollmentYear, EducationType, AcademicStatus, GPA, AvatarUrl, Address)
-        VALUES (@studentId, @fullName, @dateOfBirth, @gender, @email, @phone,
-          @classId, @majorId, @enrollmentYear, @educationType, @academicStatus, @gpa, @avatarUrl, @address)
-      `);
+    await query(
+      `INSERT INTO Students (StudentId, FullName, DateOfBirth, Gender, Email, Phone,
+        ClassId, MajorId, EnrollmentYear, EducationType, AcademicStatus, GPA, AvatarUrl, Address)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        studentId.trim(),
+        fullName.trim(),
+        dateOfBirth || null,
+        gender || 'Khác',
+        email.trim().toLowerCase(),
+        phone || null,
+        classId ? parseInt(classId) : null,
+        majorId ? parseInt(majorId) : null,
+        parseInt(enrollmentYear),
+        educationType || 'Chính quy',
+        academicStatus || 'Đang học',
+        gpa != null && gpa !== '' ? parseFloat(gpa) : null,
+        avatarUrl || null,
+        address || null,
+      ]
+    );
 
-    // Ghi audit log
-    await pool.request()
-      .input('userId', sql.Int, req.user.userId)
-      .input('username', sql.NVarChar(100), req.user.username)
-      .input('studentId', sql.NVarChar(100), studentId)
-      .input('newValues', sql.NVarChar(sql.MAX), JSON.stringify({ studentId, fullName, email }))
-      .query(`INSERT INTO AuditLogs (UserId, Username, Action, EntityName, EntityId, NewValues)
-              VALUES (@userId, @username, 'CREATE_STUDENT', 'Students', @studentId, @newValues)`);
+    await query(
+      `INSERT INTO AuditLogs (UserId, Username, Action, EntityName, EntityId, NewValues)
+       VALUES (?, ?, 'CREATE_STUDENT', 'Students', ?, ?)`,
+      [req.user.userId, req.user.username, studentId.trim(), JSON.stringify({ studentId, fullName, email })]
+    );
 
-    return res.status(201).json({ success: true, message: 'Thêm sinh viên thành công.', studentId });
+    return res.status(201).json({ success: true, message: 'Thêm sinh viên thành công.', studentId: studentId.trim() });
   } catch (err) {
     console.error('Lỗi thêm sinh viên:', err.message);
-    if (err.message.includes('UNIQUE') || err.message.includes('duplicate')) {
+    if (err.code === 'ER_DUP_ENTRY' || err.message.includes('Duplicate')) {
       return res.status(409).json({ success: false, message: 'Email đã tồn tại trong hệ thống.' });
     }
     return res.status(500).json({ success: false, message: 'Lỗi server.' });
@@ -241,55 +267,47 @@ router.put('/:id', authenticate, authorize('Admin', 'Staff'), [
   const { id } = req.params;
 
   try {
-    const pool = await getPool();
-
-    // Lấy dữ liệu cũ để ghi audit log
-    const oldResult = await pool.request()
-      .input('studentId', sql.NVarChar(20), id)
-      .query('SELECT * FROM Students WHERE StudentId = @studentId');
-
-    if (oldResult.recordset.length === 0) {
+    const oldRows = await query('SELECT * FROM Students WHERE StudentId = ?', [id]);
+    if (oldRows.length === 0) {
       return res.status(404).json({ success: false, message: 'Sinh viên không tồn tại.' });
     }
 
     const {
       fullName, dateOfBirth, gender, email, phone,
-      classId, majorId, enrollmentYear, educationType, academicStatus, gpa, avatarUrl, address
+      classId, majorId, enrollmentYear, educationType, academicStatus, gpa, avatarUrl, address,
     } = req.body;
 
-    await pool.request()
-      .input('studentId', sql.NVarChar(20), id)
-      .input('fullName', sql.NVarChar(150), fullName)
-      .input('dateOfBirth', sql.Date, dateOfBirth || null)
-      .input('gender', sql.NVarChar(10), gender)
-      .input('email', sql.NVarChar(150), email)
-      .input('phone', sql.NVarChar(20), phone || null)
-      .input('classId', sql.Int, classId ? parseInt(classId) : null)
-      .input('majorId', sql.Int, majorId ? parseInt(majorId) : null)
-      .input('enrollmentYear', sql.Int, parseInt(enrollmentYear))
-      .input('educationType', sql.NVarChar(50), educationType)
-      .input('academicStatus', sql.NVarChar(50), academicStatus)
-      .input('gpa', sql.Decimal(4, 2), gpa != null ? parseFloat(gpa) : null)
-      .input('avatarUrl', sql.NVarChar(500), avatarUrl || null)
-      .input('address', sql.NVarChar(500), address || null)
-      .query(`
-        UPDATE Students SET
-          FullName=@fullName, DateOfBirth=@dateOfBirth, Gender=@gender,
-          Email=@email, Phone=@phone, ClassId=@classId, MajorId=@majorId,
-          EnrollmentYear=@enrollmentYear, EducationType=@educationType,
-          AcademicStatus=@academicStatus, GPA=@gpa, AvatarUrl=@avatarUrl,
-          Address=@address, UpdatedAt=SYSDATETIME()
-        WHERE StudentId = @studentId
-      `);
+    await query(
+      `UPDATE Students SET
+        FullName = ?, DateOfBirth = ?, Gender = ?,
+        Email = ?, Phone = ?, ClassId = ?, MajorId = ?,
+        EnrollmentYear = ?, EducationType = ?,
+        AcademicStatus = ?, GPA = ?, AvatarUrl = ?,
+        Address = ?, UpdatedAt = NOW()
+       WHERE StudentId = ?`,
+      [
+        fullName,
+        dateOfBirth || null,
+        gender,
+        email,
+        phone || null,
+        classId ? parseInt(classId) : null,
+        majorId ? parseInt(majorId) : null,
+        parseInt(enrollmentYear),
+        educationType,
+        academicStatus,
+        gpa != null && gpa !== '' ? parseFloat(gpa) : null,
+        avatarUrl || null,
+        address || null,
+        id,
+      ]
+    );
 
-    await pool.request()
-      .input('userId', sql.Int, req.user.userId)
-      .input('username', sql.NVarChar(100), req.user.username)
-      .input('studentId', sql.NVarChar(100), id)
-      .input('oldValues', sql.NVarChar(sql.MAX), JSON.stringify(oldResult.recordset[0]))
-      .input('newValues', sql.NVarChar(sql.MAX), JSON.stringify(req.body))
-      .query(`INSERT INTO AuditLogs (UserId, Username, Action, EntityName, EntityId, OldValues, NewValues)
-              VALUES (@userId, @username, 'UPDATE_STUDENT', 'Students', @studentId, @oldValues, @newValues)`);
+    await query(
+      `INSERT INTO AuditLogs (UserId, Username, Action, EntityName, EntityId, OldValues, NewValues)
+       VALUES (?, ?, 'UPDATE_STUDENT', 'Students', ?, ?, ?)`,
+      [req.user.userId, req.user.username, id, JSON.stringify(oldRows[0]), JSON.stringify(req.body)]
+    );
 
     return res.json({ success: true, message: 'Cập nhật sinh viên thành công.' });
   } catch (err) {
@@ -303,31 +321,18 @@ router.delete('/:id', authenticate, authorize('Admin'), async (req, res) => {
   const { id } = req.params;
 
   try {
-    const pool = await getPool();
-
-    const existing = await pool.request()
-      .input('studentId', sql.NVarChar(20), id)
-      .query('SELECT StudentId, FullName FROM Students WHERE StudentId = @studentId');
-
-    if (existing.recordset.length === 0) {
+    const existing = await query('SELECT StudentId, FullName FROM Students WHERE StudentId = ?', [id]);
+    if (existing.length === 0) {
       return res.status(404).json({ success: false, message: 'Sinh viên không tồn tại.' });
     }
 
-    // Xóa liên kết Users trước
-    await pool.request()
-      .input('studentId', sql.NVarChar(20), id)
-      .query('UPDATE Users SET StudentId = NULL WHERE StudentId = @studentId');
-
-    await pool.request()
-      .input('studentId', sql.NVarChar(20), id)
-      .query('DELETE FROM Students WHERE StudentId = @studentId');
-
-    await pool.request()
-      .input('userId', sql.Int, req.user.userId)
-      .input('username', sql.NVarChar(100), req.user.username)
-      .input('studentId', sql.NVarChar(100), id)
-      .query(`INSERT INTO AuditLogs (UserId, Username, Action, EntityName, EntityId)
-              VALUES (@userId, @username, 'DELETE_STUDENT', 'Students', @studentId)`);
+    await query('UPDATE Users SET StudentId = NULL WHERE StudentId = ?', [id]);
+    await query('DELETE FROM Students WHERE StudentId = ?', [id]);
+    await query(
+      `INSERT INTO AuditLogs (UserId, Username, Action, EntityName, EntityId)
+       VALUES (?, ?, 'DELETE_STUDENT', 'Students', ?)`,
+      [req.user.userId, req.user.username, id]
+    );
 
     return res.json({ success: true, message: 'Xóa sinh viên thành công.' });
   } catch (err) {

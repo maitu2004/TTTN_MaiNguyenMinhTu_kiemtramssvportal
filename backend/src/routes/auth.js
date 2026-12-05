@@ -1,6 +1,7 @@
 /**
  * Route đăng nhập và xác thực
  * POST /api/auth/login
+ * POST /api/auth/refresh
  * POST /api/auth/logout
  * GET  /api/auth/me
  */
@@ -9,7 +10,7 @@ const router = express.Router();
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const { body, validationResult } = require('express-validator');
-const { getPool, sql } = require('../config/database');
+const { query } = require('../config/database');
 const { authenticate } = require('../middleware/auth');
 
 // ─── POST /api/auth/login ─────────────────────────────────────────────────────
@@ -26,27 +27,24 @@ router.post(
     }
 
     const { username, password } = req.body;
+    const trimmed = username.trim();
 
     try {
-      const pool = await getPool();
+      const users = await query(
+        `SELECT UserId, Username, PasswordHash, Role, StudentId, FullName, Email,
+                IsActive, FailedLoginCount, LockedUntil
+         FROM Users
+         WHERE Username = ? OR Email = ? OR StudentId = ?
+         LIMIT 1`,
+        [trimmed, trimmed, trimmed]
+      );
 
-      // Lấy thông tin tài khoản
-      const result = await pool.request()
-        .input('username', sql.NVarChar(100), username.trim())
-        .query(`
-          SELECT UserId, Username, PasswordHash, Role, StudentId, FullName, Email,
-                 IsActive, FailedLoginCount, LockedUntil
-          FROM Users
-          WHERE Username = @username OR Email = @username OR StudentId = @username
-        `);
-
-      if (result.recordset.length === 0) {
+      if (users.length === 0) {
         return res.status(401).json({ success: false, message: 'Tên đăng nhập hoặc mật khẩu không đúng.' });
       }
 
-      const user = result.recordset[0];
+      const user = users[0];
 
-      // Kiểm tra tài khoản bị khóa
       if (!user.IsActive) {
         return res.status(403).json({ success: false, message: 'Tài khoản đã bị vô hiệu hóa.' });
       }
@@ -58,11 +56,10 @@ router.post(
         const remaining = Math.ceil((new Date(user.LockedUntil) - new Date()) / 60000);
         return res.status(429).json({
           success: false,
-          message: `Tài khoản bị khóa tạm thời. Thử lại sau ${remaining} phút.`
+          message: `Tài khoản bị khóa tạm thời. Thử lại sau ${remaining} phút.`,
         });
       }
 
-      // Kiểm tra mật khẩu
       const isValid = await bcrypt.compare(password, user.PasswordHash);
 
       if (!isValid) {
@@ -72,38 +69,31 @@ router.post(
           lockedUntil = new Date(Date.now() + lockoutMinutes * 60000);
         }
 
-        await pool.request()
-          .input('failCount', sql.Int, newFailCount)
-          .input('lockedUntil', sql.DateTime2, lockedUntil)
-          .input('userId', sql.Int, user.UserId)
-          .query('UPDATE Users SET FailedLoginCount=@failCount, LockedUntil=@lockedUntil WHERE UserId=@userId');
+        await query(
+          'UPDATE Users SET FailedLoginCount = ?, LockedUntil = ? WHERE UserId = ?',
+          [newFailCount, lockedUntil, user.UserId]
+        );
 
         const remaining = maxAttempts - newFailCount;
         return res.status(401).json({
           success: false,
           message: remaining > 0
             ? `Mật khẩu không đúng. Còn ${remaining} lần thử.`
-            : `Tài khoản bị khóa ${lockoutMinutes} phút do nhập sai nhiều lần.`
+            : `Tài khoản bị khóa ${lockoutMinutes} phút do nhập sai nhiều lần.`,
         });
       }
 
-      // Đăng nhập thành công - reset fail count
-      await pool.request()
-        .input('userId', sql.Int, user.UserId)
-        .query('UPDATE Users SET FailedLoginCount=0, LockedUntil=NULL, LastLoginAt=SYSDATETIME() WHERE UserId=@userId');
+      await query(
+        'UPDATE Users SET FailedLoginCount = 0, LockedUntil = NULL, LastLoginAt = NOW() WHERE UserId = ?',
+        [user.UserId]
+      );
 
-      // Ghi audit log
-      await pool.request()
-        .input('userId', sql.Int, user.UserId)
-        .input('username', sql.NVarChar(100), user.Username)
-        .input('ip', sql.NVarChar(50), req.ip || '')
-        .input('ua', sql.NVarChar(500), (req.headers['user-agent'] || '').substring(0, 500))
-        .query(`
-          INSERT INTO AuditLogs (UserId, Username, Action, IpAddress, UserAgent)
-          VALUES (@userId, @username, 'LOGIN', @ip, @ua)
-        `);
+      await query(
+        'INSERT INTO AuditLogs (UserId, Username, Action, IpAddress, UserAgent) VALUES (?, ?, ?, ?, ?)',
+        [user.UserId, user.Username, 'LOGIN', req.ip || '', (req.headers['user-agent'] || '').substring(0, 500)]
+      );
 
-      // Tạo JWT
+      const jwtSecret = process.env.JWT_SECRET || 'webtracuumssv_fallback_secret_change_in_production_2026';
       const payload = {
         userId: user.UserId,
         username: user.Username,
@@ -112,13 +102,13 @@ router.post(
         fullName: user.FullName,
       };
 
-      const token = jwt.sign(payload, process.env.JWT_SECRET, {
+      const token = jwt.sign(payload, jwtSecret, {
         expiresIn: process.env.JWT_EXPIRES_IN || '15m',
       });
 
       const refreshToken = jwt.sign(
         { userId: user.UserId, username: user.Username, type: 'refresh' },
-        process.env.JWT_SECRET,
+        jwtSecret,
         { expiresIn: process.env.JWT_REFRESH_EXPIRES_IN || '7d' }
       );
 
@@ -151,24 +141,25 @@ router.post('/refresh', async (req, res) => {
   }
 
   try {
-    const decoded = jwt.verify(refreshToken, process.env.JWT_SECRET);
+    const jwtSecret = process.env.JWT_SECRET || 'webtracuumssv_fallback_secret_change_in_production_2026';
+    const decoded = jwt.verify(refreshToken, jwtSecret);
     if (decoded.type !== 'refresh') {
       return res.status(401).json({ success: false, message: 'Token không hợp lệ.' });
     }
 
-    const pool = await getPool();
-    const result = await pool.request()
-      .input('userId', sql.Int, decoded.userId)
-      .query('SELECT UserId, Username, Role, StudentId, FullName, IsActive FROM Users WHERE UserId=@userId');
+    const rows = await query(
+      'SELECT UserId, Username, Role, StudentId, FullName, IsActive FROM Users WHERE UserId = ?',
+      [decoded.userId]
+    );
 
-    if (result.recordset.length === 0 || !result.recordset[0].IsActive) {
+    if (rows.length === 0 || !rows[0].IsActive) {
       return res.status(401).json({ success: false, message: 'Tài khoản không hợp lệ.' });
     }
 
-    const user = result.recordset[0];
+    const user = rows[0];
     const newToken = jwt.sign(
       { userId: user.UserId, username: user.Username, role: user.Role, studentId: user.StudentId, fullName: user.FullName },
-      process.env.JWT_SECRET,
+      jwtSecret,
       { expiresIn: process.env.JWT_EXPIRES_IN || '15m' }
     );
 
@@ -181,19 +172,17 @@ router.post('/refresh', async (req, res) => {
 // ─── GET /api/auth/me ─────────────────────────────────────────────────────────
 router.get('/me', authenticate, async (req, res) => {
   try {
-    const pool = await getPool();
-    const result = await pool.request()
-      .input('userId', sql.Int, req.user.userId)
-      .query(`
-        SELECT UserId, Username, Role, StudentId, FullName, Email, IsActive, LastLoginAt, CreatedAt
-        FROM Users WHERE UserId = @userId
-      `);
+    const rows = await query(
+      `SELECT UserId, Username, Role, StudentId, FullName, Email, IsActive, LastLoginAt, CreatedAt
+       FROM Users WHERE UserId = ?`,
+      [req.user.userId]
+    );
 
-    if (result.recordset.length === 0) {
+    if (rows.length === 0) {
       return res.status(404).json({ success: false, message: 'Tài khoản không tồn tại.' });
     }
 
-    return res.json({ success: true, user: result.recordset[0] });
+    return res.json({ success: true, user: rows[0] });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Lỗi server.' });
   }
@@ -202,12 +191,10 @@ router.get('/me', authenticate, async (req, res) => {
 // ─── POST /api/auth/logout ────────────────────────────────────────────────────
 router.post('/logout', authenticate, async (req, res) => {
   try {
-    const pool = await getPool();
-    await pool.request()
-      .input('userId', sql.Int, req.user.userId)
-      .input('username', sql.NVarChar(100), req.user.username)
-      .input('ip', sql.NVarChar(50), req.ip || '')
-      .query(`INSERT INTO AuditLogs (UserId, Username, Action, IpAddress) VALUES (@userId, @username, 'LOGOUT', @ip)`);
+    await query(
+      'INSERT INTO AuditLogs (UserId, Username, Action, IpAddress) VALUES (?, ?, ?, ?)',
+      [req.user.userId, req.user.username, 'LOGOUT', req.ip || '']
+    );
   } catch { /* ignore */ }
 
   return res.json({ success: true, message: 'Đã đăng xuất.' });

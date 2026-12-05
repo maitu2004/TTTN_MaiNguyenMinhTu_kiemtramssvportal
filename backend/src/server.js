@@ -123,12 +123,12 @@ app.use((err, req, res, next) => {
 
 // ─── Khởi chạy server ─────────────────────────────────────────────────────────
 async function start() {
-  console.log('🔌 Đang kết nối SQL Server...');
+  console.log('🔌 Đang kết nối MySQL...');
   try {
     await getPool(); // Khởi tạo pool ngay khi start
   } catch (err) {
     console.warn('⚠️  Không thể kết nối database khi khởi động. Server vẫn chạy.');
-    console.warn('   Kiểm tra file .env và đảm bảo SQL Server đang chạy.');
+    console.warn('   Kiểm tra file .env (DATABASE_URL hoặc DB_SERVER/DB_USER) và đảm bảo MySQL đang chạy.');
   }
 
   const server = app.listen(PORT, () => {

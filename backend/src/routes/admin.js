@@ -1,42 +1,46 @@
 /**
- * Routes quản trị hệ thống EduPortal (Admin only)
+ * Routes quản trị hệ thống EduPortal (Admin only) - MySQL / TiDB Cloud
  * Bao gồm:
  * 1. Tổng quan & Thống kê (/overview)
  * 2. Khoa - Ngành - Lớp (Kiểm tra ràng buộc dữ liệu con khi xóa)
- * 3. Sinh viên (Tìm kiếm, phân trang, CRUD, CSV, Chi tiết đa tab)
+ * 3. Sinh viên (Tìm kiếm, phân trang LIMIT/OFFSET, CRUD, Chi tiết đa tab)
  * 4. Tài khoản (Tạo, đặt lại mật khẩu, khóa/mở khóa, đổi vai trò)
- * 5. Học vụ (Học kỳ, Học phần, Lớp học phần, Đăng ký HP, Lịch thi, Điểm danh, Nhập điểm 0-10)
+ * 5. Học vụ (Học kỳ, Học phần, Lớp học phần, Điểm, Lịch thi)
  * 6. Nhật ký thao tác (Audit logs)
  */
 const express = require('express');
 const router = express.Router();
 const bcrypt = require('bcryptjs');
 const { body, validationResult } = require('express-validator');
-const { getPool, sql } = require('../config/database');
+const { query } = require('../config/database');
 const { authenticate, authorize } = require('../middleware/auth');
 
-// Yêu cầu quyền Quản trị viên (Admin) cho tất cả các thao tác
 router.use(authenticate, authorize('Admin'));
 
 // Helper ghi nhật ký kiểm toán (Audit Log)
-async function writeAuditLog(pool, req, action, entityName, entityId, details) {
+async function writeAuditLog(req, action, entityName, entityId, details) {
   try {
-    await pool.request()
-      .input('userId', sql.Int, req.user?.userId || null)
-      .input('username', sql.NVarChar(100), req.user?.username || 'admin')
-      .input('action', sql.NVarChar(100), action)
-      .input('entityName', sql.NVarChar(100), entityName)
-      .input('entityId', sql.NVarChar(100), entityId ? String(entityId) : null)
-      .input('newValues', sql.NVarChar(sql.MAX), details ? JSON.stringify(details) : null)
-      .input('ip', sql.NVarChar(50), req.ip || '')
-      .input('ua', sql.NVarChar(500), (req.headers['user-agent'] || '').substring(0, 500))
-      .query(`
-        INSERT INTO AuditLogs (UserId, Username, Action, EntityName, EntityId, NewValues, IpAddress, UserAgent)
-        VALUES (@userId, @username, @action, @entityName, @entityId, @newValues, @ip, @ua)
-      `);
+    await query(
+      `INSERT INTO AuditLogs (UserId, Username, Action, EntityName, EntityId, NewValues, IpAddress, UserAgent)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        req.user?.userId || null,
+        req.user?.username || 'admin',
+        action,
+        entityName,
+        entityId ? String(entityId) : null,
+        details ? JSON.stringify(details) : null,
+        req.ip || '',
+        (req.headers['user-agent'] || '').substring(0, 500),
+      ]
+    );
   } catch (err) {
     console.error('Lỗi ghi audit log:', err.message);
   }
+}
+
+function isDuplicateError(err) {
+  return err?.code === 'ER_DUP_ENTRY' || (err?.message && err.message.includes('Duplicate'));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -44,18 +48,14 @@ async function writeAuditLog(pool, req, action, entityName, entityId, details) {
 // ─────────────────────────────────────────────────────────────────────────────
 router.get('/overview', async (req, res) => {
   try {
-    const pool = await getPool();
-
-    // 4 thẻ thống kê
     const [studentsCount, facultiesCount, classesCount, lockedCount] = await Promise.all([
-      pool.request().query('SELECT COUNT(*) AS total FROM Students'),
-      pool.request().query('SELECT COUNT(*) AS total FROM Faculties WHERE IsActive = 1'),
-      pool.request().query('SELECT COUNT(*) AS total FROM Classes WHERE IsActive = 1'),
-      pool.request().query('SELECT COUNT(*) AS total FROM Users WHERE IsActive = 0 OR (LockedUntil IS NOT NULL AND LockedUntil > SYSDATETIME())'),
+      query('SELECT COUNT(*) AS total FROM Students'),
+      query('SELECT COUNT(*) AS total FROM Faculties WHERE IsActive = 1'),
+      query('SELECT COUNT(*) AS total FROM Classes WHERE IsActive = 1'),
+      query('SELECT COUNT(*) AS total FROM Users WHERE IsActive = 0 OR (LockedUntil IS NOT NULL AND LockedUntil > NOW())'),
     ]);
 
-    // Phân bổ sinh viên theo khoa (Biểu đồ)
-    const facultyDist = await pool.request().query(`
+    const facultyDist = await query(`
       SELECT f.FacultyId, f.FacultyName, f.FacultyCode, COUNT(s.StudentId) AS StudentCount
       FROM Faculties f
       LEFT JOIN Majors m ON f.FacultyId = m.FacultyId
@@ -64,24 +64,24 @@ router.get('/overview', async (req, res) => {
       ORDER BY StudentCount DESC
     `);
 
-    // Danh sách thao tác gần đây
-    const recentLogs = await pool.request().query(`
-      SELECT TOP 8 LogId, Username, Action, EntityName, EntityId, NewValues, IpAddress, CreatedAt
+    const recentLogs = await query(`
+      SELECT LogId, Username, Action, EntityName, EntityId, NewValues, IpAddress, CreatedAt
       FROM AuditLogs
       ORDER BY CreatedAt DESC
+      LIMIT 8
     `);
 
     return res.json({
       success: true,
       data: {
         stats: {
-          totalStudents: studentsCount.recordset[0]?.total || 0,
-          totalFaculties: facultiesCount.recordset[0]?.total || 0,
-          totalClasses: classesCount.recordset[0]?.total || 0,
-          lockedAccounts: lockedCount.recordset[0]?.total || 0,
+          totalStudents: Number(studentsCount[0]?.total || 0),
+          totalFaculties: Number(facultiesCount[0]?.total || 0),
+          totalClasses: Number(classesCount[0]?.total || 0),
+          lockedAccounts: Number(lockedCount[0]?.total || 0),
         },
-        facultyDistribution: facultyDist.recordset || [],
-        recentLogs: recentLogs.recordset || [],
+        facultyDistribution: facultyDist || [],
+        recentLogs: recentLogs || [],
       },
     });
   } catch (err) {
@@ -93,24 +93,14 @@ router.get('/overview', async (req, res) => {
 // ─────────────────────────────────────────────────────────────────────────────
 // 2. KHOA - NGÀNH - LỚP (CƠ CẤU HỌC THUẬT)
 // ─────────────────────────────────────────────────────────────────────────────
-
-// Lấy toàn bộ cây Khoa -> Ngành -> Lớp
 router.get('/structure/all', async (req, res) => {
   try {
-    const pool = await getPool();
-    const [facs, majs, cls] = await Promise.all([
-      pool.request().query('SELECT * FROM Faculties ORDER BY FacultyCode'),
-      pool.request().query('SELECT * FROM Majors ORDER BY MajorCode'),
-      pool.request().query('SELECT * FROM Classes ORDER BY ClassName'),
+    const [faculties, majors, classes] = await Promise.all([
+      query('SELECT * FROM Faculties ORDER BY FacultyCode'),
+      query('SELECT * FROM Majors ORDER BY MajorCode'),
+      query('SELECT * FROM Classes ORDER BY ClassName'),
     ]);
-    return res.json({
-      success: true,
-      data: {
-        faculties: facs.recordset,
-        majors: majs.recordset,
-        classes: cls.recordset,
-      },
-    });
+    return res.json({ success: true, data: { faculties, majors, classes } });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Lỗi server.' });
   }
@@ -123,19 +113,14 @@ router.post('/faculties', async (req, res) => {
     return res.status(400).json({ success: false, message: 'Vui lòng nhập mã khoa và tên khoa.' });
   }
   try {
-    const pool = await getPool();
-    await pool.request()
-      .input('code', sql.NVarChar(20), facultyCode.trim().toUpperCase())
-      .input('name', sql.NVarChar(200), facultyName.trim())
-      .input('desc', sql.NVarChar(500), description || null)
-      .query(`
-        INSERT INTO Faculties (FacultyCode, FacultyName, Description)
-        VALUES (@code, @name, @desc)
-      `);
-    await writeAuditLog(pool, req, 'INSERT', 'Faculties', facultyCode, { facultyName });
+    await query(
+      'INSERT INTO Faculties (FacultyCode, FacultyName, Description) VALUES (?, ?, ?)',
+      [facultyCode.trim().toUpperCase(), facultyName.trim(), description || null]
+    );
+    await writeAuditLog(req, 'INSERT', 'Faculties', facultyCode, { facultyName });
     return res.status(201).json({ success: true, message: 'Thêm khoa thành công!' });
   } catch (err) {
-    if (err.message.includes('UNIQUE')) {
+    if (isDuplicateError(err)) {
       return res.status(409).json({ success: false, message: 'Mã khoa này đã tồn tại.' });
     }
     return res.status(500).json({ success: false, message: 'Lỗi server.' });
@@ -146,18 +131,11 @@ router.put('/faculties/:id', async (req, res) => {
   const { id } = req.params;
   const { facultyName, description, isActive } = req.body;
   try {
-    const pool = await getPool();
-    await pool.request()
-      .input('id', sql.Int, parseInt(id))
-      .input('name', sql.NVarChar(200), facultyName.trim())
-      .input('desc', sql.NVarChar(500), description || null)
-      .input('active', sql.Bit, isActive !== undefined ? isActive : 1)
-      .query(`
-        UPDATE Faculties
-        SET FacultyName = @name, Description = @desc, IsActive = @active, UpdatedAt = SYSDATETIME()
-        WHERE FacultyId = @id
-      `);
-    await writeAuditLog(pool, req, 'UPDATE', 'Faculties', id, { facultyName, isActive });
+    await query(
+      'UPDATE Faculties SET FacultyName = ?, Description = ?, IsActive = ?, UpdatedAt = NOW() WHERE FacultyId = ?',
+      [facultyName.trim(), description || null, isActive !== undefined ? (isActive ? 1 : 0) : 1, parseInt(id)]
+    );
+    await writeAuditLog(req, 'UPDATE', 'Faculties', id, { facultyName, isActive });
     return res.json({ success: true, message: 'Cập nhật khoa thành công!' });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Lỗi server.' });
@@ -167,24 +145,17 @@ router.put('/faculties/:id', async (req, res) => {
 router.delete('/faculties/:id', async (req, res) => {
   const { id } = req.params;
   try {
-    const pool = await getPool();
-    // Ràng buộc dữ liệu con: kiểm tra xem có ngành trực thuộc không
-    const checkMajors = await pool.request()
-      .input('id', sql.Int, parseInt(id))
-      .query('SELECT COUNT(*) AS total FROM Majors WHERE FacultyId = @id');
-
-    if (checkMajors.recordset[0]?.total > 0) {
+    const checkMajors = await query('SELECT COUNT(*) AS total FROM Majors WHERE FacultyId = ?', [parseInt(id)]);
+    const total = Number(checkMajors[0]?.total || 0);
+    if (total > 0) {
       return res.status(400).json({
         success: false,
-        message: `Không thể xóa khoa vì còn ${checkMajors.recordset[0].total} ngành trực thuộc. Vui lòng chuyển hoặc xóa các ngành trước!`,
+        message: `Không thể xóa khoa vì còn ${total} ngành trực thuộc. Vui lòng chuyển hoặc xóa các ngành trước!`,
       });
     }
 
-    await pool.request()
-      .input('id', sql.Int, parseInt(id))
-      .query('DELETE FROM Faculties WHERE FacultyId = @id');
-
-    await writeAuditLog(pool, req, 'DELETE', 'Faculties', id, null);
+    await query('DELETE FROM Faculties WHERE FacultyId = ?', [parseInt(id)]);
+    await writeAuditLog(req, 'DELETE', 'Faculties', id, null);
     return res.json({ success: true, message: 'Xóa khoa thành công!' });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Lỗi khi xóa khoa.' });
@@ -198,20 +169,14 @@ router.post('/majors', async (req, res) => {
     return res.status(400).json({ success: false, message: 'Vui lòng nhập đầy đủ mã ngành, tên ngành và khoa trực thuộc.' });
   }
   try {
-    const pool = await getPool();
-    await pool.request()
-      .input('code', sql.NVarChar(20), majorCode.trim().toUpperCase())
-      .input('name', sql.NVarChar(200), majorName.trim())
-      .input('facId', sql.Int, parseInt(facultyId))
-      .input('desc', sql.NVarChar(500), description || null)
-      .query(`
-        INSERT INTO Majors (MajorCode, MajorName, FacultyId, Description)
-        VALUES (@code, @name, @facId, @desc)
-      `);
-    await writeAuditLog(pool, req, 'INSERT', 'Majors', majorCode, { majorName, facultyId });
+    await query(
+      'INSERT INTO Majors (MajorCode, MajorName, FacultyId, Description) VALUES (?, ?, ?, ?)',
+      [majorCode.trim().toUpperCase(), majorName.trim(), parseInt(facultyId), description || null]
+    );
+    await writeAuditLog(req, 'INSERT', 'Majors', majorCode, { majorName, facultyId });
     return res.status(201).json({ success: true, message: 'Thêm ngành học thành công!' });
   } catch (err) {
-    if (err.message.includes('UNIQUE')) return res.status(409).json({ success: false, message: 'Mã ngành đã tồn tại.' });
+    if (isDuplicateError(err)) return res.status(409).json({ success: false, message: 'Mã ngành đã tồn tại.' });
     return res.status(500).json({ success: false, message: 'Lỗi server.' });
   }
 });
@@ -220,19 +185,11 @@ router.put('/majors/:id', async (req, res) => {
   const { id } = req.params;
   const { majorName, facultyId, description, isActive } = req.body;
   try {
-    const pool = await getPool();
-    await pool.request()
-      .input('id', sql.Int, parseInt(id))
-      .input('name', sql.NVarChar(200), majorName.trim())
-      .input('facId', sql.Int, parseInt(facultyId))
-      .input('desc', sql.NVarChar(500), description || null)
-      .input('active', sql.Bit, isActive !== undefined ? isActive : 1)
-      .query(`
-        UPDATE Majors
-        SET MajorName = @name, FacultyId = @facId, Description = @desc, IsActive = @active, UpdatedAt = SYSDATETIME()
-        WHERE MajorId = @id
-      `);
-    await writeAuditLog(pool, req, 'UPDATE', 'Majors', id, { majorName });
+    await query(
+      'UPDATE Majors SET MajorName = ?, FacultyId = ?, Description = ?, IsActive = ?, UpdatedAt = NOW() WHERE MajorId = ?',
+      [majorName.trim(), parseInt(facultyId), description || null, isActive !== undefined ? (isActive ? 1 : 0) : 1, parseInt(id)]
+    );
+    await writeAuditLog(req, 'UPDATE', 'Majors', id, { majorName });
     return res.json({ success: true, message: 'Cập nhật ngành học thành công!' });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Lỗi server.' });
@@ -242,24 +199,17 @@ router.put('/majors/:id', async (req, res) => {
 router.delete('/majors/:id', async (req, res) => {
   const { id } = req.params;
   try {
-    const pool = await getPool();
-    // Ràng buộc dữ liệu con: kiểm tra lớp học
-    const checkClasses = await pool.request()
-      .input('id', sql.Int, parseInt(id))
-      .query('SELECT COUNT(*) AS total FROM Classes WHERE MajorId = @id');
-
-    if (checkClasses.recordset[0]?.total > 0) {
+    const checkClasses = await query('SELECT COUNT(*) AS total FROM Classes WHERE MajorId = ?', [parseInt(id)]);
+    const total = Number(checkClasses[0]?.total || 0);
+    if (total > 0) {
       return res.status(400).json({
         success: false,
-        message: `Không thể xóa ngành vì còn ${checkClasses.recordset[0].total} lớp trực thuộc. Vui lòng chuyển hoặc xóa các lớp trước!`,
+        message: `Không thể xóa ngành vì còn ${total} lớp trực thuộc. Vui lòng chuyển hoặc xóa các lớp trước!`,
       });
     }
 
-    await pool.request()
-      .input('id', sql.Int, parseInt(id))
-      .query('DELETE FROM Majors WHERE MajorId = @id');
-
-    await writeAuditLog(pool, req, 'DELETE', 'Majors', id, null);
+    await query('DELETE FROM Majors WHERE MajorId = ?', [parseInt(id)]);
+    await writeAuditLog(req, 'DELETE', 'Majors', id, null);
     return res.json({ success: true, message: 'Xóa ngành học thành công!' });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Lỗi khi xóa ngành.' });
@@ -273,20 +223,14 @@ router.post('/classes', async (req, res) => {
     return res.status(400).json({ success: false, message: 'Vui lòng nhập tên lớp, ngành học và khóa/niên khóa.' });
   }
   try {
-    const pool = await getPool();
-    await pool.request()
-      .input('name', sql.NVarChar(50), className.trim().toUpperCase())
-      .input('majId', sql.Int, parseInt(majorId))
-      .input('year', sql.Int, parseInt(academicYear))
-      .input('max', sql.Int, parseInt(maxStudents) || 60)
-      .query(`
-        INSERT INTO Classes (ClassName, MajorId, AcademicYear, MaxStudents)
-        VALUES (@name, @majId, @year, @max)
-      `);
-    await writeAuditLog(pool, req, 'INSERT', 'Classes', className, { majorId, academicYear });
+    await query(
+      'INSERT INTO Classes (ClassName, MajorId, AcademicYear, MaxStudents) VALUES (?, ?, ?, ?)',
+      [className.trim().toUpperCase(), parseInt(majorId), parseInt(academicYear), parseInt(maxStudents) || 60]
+    );
+    await writeAuditLog(req, 'INSERT', 'Classes', className, { majorId, academicYear });
     return res.status(201).json({ success: true, message: 'Thêm lớp học thành công!' });
   } catch (err) {
-    if (err.message.includes('UNIQUE')) return res.status(409).json({ success: false, message: 'Tên lớp này đã tồn tại.' });
+    if (isDuplicateError(err)) return res.status(409).json({ success: false, message: 'Tên lớp này đã tồn tại.' });
     return res.status(500).json({ success: false, message: 'Lỗi server.' });
   }
 });
@@ -295,20 +239,18 @@ router.put('/classes/:id', async (req, res) => {
   const { id } = req.params;
   const { className, majorId, academicYear, maxStudents, isActive } = req.body;
   try {
-    const pool = await getPool();
-    await pool.request()
-      .input('id', sql.Int, parseInt(id))
-      .input('name', sql.NVarChar(50), className.trim().toUpperCase())
-      .input('majId', sql.Int, parseInt(majorId))
-      .input('year', sql.Int, parseInt(academicYear))
-      .input('max', sql.Int, parseInt(maxStudents) || 60)
-      .input('active', sql.Bit, isActive !== undefined ? isActive : 1)
-      .query(`
-        UPDATE Classes
-        SET ClassName = @name, MajorId = @majId, AcademicYear = @year, MaxStudents = @max, IsActive = @active, UpdatedAt = SYSDATETIME()
-        WHERE ClassId = @id
-      `);
-    await writeAuditLog(pool, req, 'UPDATE', 'Classes', id, { className });
+    await query(
+      'UPDATE Classes SET ClassName = ?, MajorId = ?, AcademicYear = ?, MaxStudents = ?, IsActive = ?, UpdatedAt = NOW() WHERE ClassId = ?',
+      [
+        className.trim().toUpperCase(),
+        parseInt(majorId),
+        parseInt(academicYear),
+        parseInt(maxStudents) || 60,
+        isActive !== undefined ? (isActive ? 1 : 0) : 1,
+        parseInt(id),
+      ]
+    );
+    await writeAuditLog(req, 'UPDATE', 'Classes', id, { className });
     return res.json({ success: true, message: 'Cập nhật lớp học thành công!' });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Lỗi server.' });
@@ -318,24 +260,17 @@ router.put('/classes/:id', async (req, res) => {
 router.delete('/classes/:id', async (req, res) => {
   const { id } = req.params;
   try {
-    const pool = await getPool();
-    // Ràng buộc dữ liệu con: kiểm tra sinh viên trong lớp
-    const checkStudents = await pool.request()
-      .input('id', sql.Int, parseInt(id))
-      .query('SELECT COUNT(*) AS total FROM Students WHERE ClassId = @id');
-
-    if (checkStudents.recordset[0]?.total > 0) {
+    const checkStudents = await query('SELECT COUNT(*) AS total FROM Students WHERE ClassId = ?', [parseInt(id)]);
+    const total = Number(checkStudents[0]?.total || 0);
+    if (total > 0) {
       return res.status(400).json({
         success: false,
-        message: `Không thể xóa lớp vì còn ${checkStudents.recordset[0].total} sinh viên theo học! Vui lòng chuyển lớp cho sinh viên trước.`,
+        message: `Không thể xóa lớp vì còn ${total} sinh viên theo học! Vui lòng chuyển lớp cho sinh viên trước.`,
       });
     }
 
-    await pool.request()
-      .input('id', sql.Int, parseInt(id))
-      .query('DELETE FROM Classes WHERE ClassId = @id');
-
-    await writeAuditLog(pool, req, 'DELETE', 'Classes', id, null);
+    await query('DELETE FROM Classes WHERE ClassId = ?', [parseInt(id)]);
+    await writeAuditLog(req, 'DELETE', 'Classes', id, null);
     return res.json({ success: true, message: 'Xóa lớp học thành công!' });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Lỗi khi xóa lớp.' });
@@ -343,9 +278,8 @@ router.delete('/classes/:id', async (req, res) => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 3. SINH VIÊN (QUẢN LÝ, TÌM KIẾM, PHÂN TRANG, CSV, CHI TIẾT ĐA TAB)
+// 3. SINH VIÊN (QUẢN LÝ, TÌM KIẾM, PHÂN TRANG LIMIT/OFFSET, CHI TIẾT ĐA TAB)
 // ─────────────────────────────────────────────────────────────────────────────
-
 router.get('/students', async (req, res) => {
   const { search, facultyId, majorId, classId, status, page = 1 } = req.query;
   const pageSize = req.query.pageSize || req.query.limit || 15;
@@ -353,54 +287,59 @@ router.get('/students', async (req, res) => {
   const ps = Math.max(1, Math.min(100, parseInt(pageSize) || 15));
   const offset = (pg - 1) * ps;
 
+  const conditions = [];
+  const params = [];
+
+  if (search && search.trim()) {
+    const keyword = `%${search.trim()}%`;
+    conditions.push('(s.StudentId LIKE ? OR s.FullName LIKE ? OR s.Email LIKE ?)');
+    params.push(keyword, keyword, keyword);
+  }
+  if (facultyId) {
+    conditions.push('f.FacultyId = ?');
+    params.push(parseInt(facultyId));
+  }
+  if (majorId) {
+    conditions.push('m.MajorId = ?');
+    params.push(parseInt(majorId));
+  }
+  if (classId) {
+    conditions.push('c.ClassId = ?');
+    params.push(parseInt(classId));
+  }
+  if (status) {
+    conditions.push('s.AcademicStatus = ?');
+    params.push(status);
+  }
+
+  const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+  const fromClause = `
+    FROM Students s
+    LEFT JOIN Classes c ON s.ClassId = c.ClassId
+    LEFT JOIN Majors m ON s.MajorId = m.MajorId
+    LEFT JOIN Faculties f ON m.FacultyId = f.FacultyId
+  `;
+
   try {
-    const pool = await getPool();
-    const reqQuery = pool.request()
-      .input('search', sql.NVarChar(100), search ? `%${search.trim()}%` : null)
-      .input('facultyId', sql.Int, facultyId ? parseInt(facultyId) : null)
-      .input('majorId', sql.Int, majorId ? parseInt(majorId) : null)
-      .input('classId', sql.Int, classId ? parseInt(classId) : null)
-      .input('status', sql.NVarChar(50), status || null)
-      .input('offset', sql.Int, offset)
-      .input('pageSize', sql.Int, ps);
-
-    const whereClause = `
-      WHERE (@search IS NULL OR s.StudentId LIKE @search OR s.FullName LIKE @search OR s.Email LIKE @search)
-        AND (@facultyId IS NULL OR f.FacultyId = @facultyId)
-        AND (@majorId IS NULL OR m.MajorId = @majorId)
-        AND (@classId IS NULL OR c.ClassId = @classId)
-        AND (@status IS NULL OR s.AcademicStatus = @status)
-    `;
-
-    const countRes = await reqQuery.query(`
-      SELECT COUNT(*) AS total
-      FROM Students s
-      LEFT JOIN Classes c ON s.ClassId = c.ClassId
-      LEFT JOIN Majors m ON s.MajorId = m.MajorId
-      LEFT JOIN Faculties f ON m.FacultyId = f.FacultyId
-      ${whereClause}
-    `);
-
-    const dataRes = await reqQuery.query(`
-      SELECT s.StudentId, s.FullName, s.DateOfBirth, s.Gender, s.Email, s.Phone,
-             s.ClassId, c.ClassName, s.MajorId, m.MajorName, f.FacultyName,
-             s.EnrollmentYear, s.EducationType, s.AcademicStatus, s.GPA, s.Address, s.UpdatedAt
-      FROM Students s
-      LEFT JOIN Classes c ON s.ClassId = c.ClassId
-      LEFT JOIN Majors m ON s.MajorId = m.MajorId
-      LEFT JOIN Faculties f ON m.FacultyId = f.FacultyId
-      ${whereClause}
-      ORDER BY s.StudentId DESC
-      OFFSET @offset ROWS FETCH NEXT @pageSize ROWS ONLY
-    `);
+    const countRes = await query(`SELECT COUNT(*) AS total ${fromClause} ${whereClause}`, params);
+    const dataRes = await query(
+      `SELECT s.StudentId, s.FullName, s.DateOfBirth, s.Gender, s.Email, s.Phone,
+              s.ClassId, c.ClassName, s.MajorId, m.MajorName, f.FacultyName,
+              s.EnrollmentYear, s.EducationType, s.AcademicStatus, s.GPA, s.Address, s.UpdatedAt
+       ${fromClause}
+       ${whereClause}
+       ORDER BY s.StudentId DESC
+       LIMIT ? OFFSET ?`,
+      [...params, ps, offset]
+    );
 
     return res.json({
       success: true,
-      data: dataRes.recordset,
+      data: dataRes,
       pagination: {
         page: pg,
         pageSize: ps,
-        totalCount: countRes.recordset[0]?.total || 0,
+        totalCount: Number(countRes[0]?.total || 0),
       },
     });
   } catch (err) {
@@ -443,66 +382,60 @@ router.post('/students', async (req, res) => {
   const safeStatus = ['Đang học', 'Bảo lưu', 'Tốt nghiệp', 'Thôi học', 'Đình chỉ'].includes(academicStatus) ? academicStatus : 'Đang học';
 
   try {
-    const pool = await getPool();
-
     if (createAccount) {
-      const existingUser = await pool.request()
-        .input('username', sql.NVarChar(100), trimmedId)
-        .query('SELECT UserId FROM Users WHERE Username = @username');
-      if (existingUser.recordset.length > 0) {
+      const existingUser = await query('SELECT UserId FROM Users WHERE Username = ?', [trimmedId]);
+      if (existingUser.length > 0) {
         return res.status(409).json({ success: false, message: `Tên đăng nhập "${trimmedId}" đã tồn tại trong bảng tài khoản.` });
       }
     }
 
-    await pool.request()
-      .input('id', sql.NVarChar(20), trimmedId)
-      .input('name', sql.NVarChar(150), trimmedName)
-      .input('dob', sql.Date, dateOfBirth || null)
-      .input('gender', sql.NVarChar(10), safeGender)
-      .input('email', sql.NVarChar(150), trimmedEmail)
-      .input('phone', sql.NVarChar(20), phone ? phone.trim() : null)
-      .input('cls', sql.Int, classId ? parseInt(classId) : null)
-      .input('maj', sql.Int, majorId ? parseInt(majorId) : null)
-      .input('year', sql.Int, parsedYear)
-      .input('edu', sql.NVarChar(50), safeEdu)
-      .input('status', sql.NVarChar(50), safeStatus)
-      .input('addr', sql.NVarChar(500), address ? address.trim() : null)
-      .query(`
-        INSERT INTO Students (StudentId, FullName, DateOfBirth, Gender, Email, Phone, ClassId, MajorId, EnrollmentYear, EducationType, AcademicStatus, Address)
-        VALUES (@id, @name, @dob, @gender, @email, @phone, @cls, @maj, @year, @edu, @status, @addr)
-      `);
+    await query(
+      `INSERT INTO Students (StudentId, FullName, DateOfBirth, Gender, Email, Phone, ClassId, MajorId, EnrollmentYear, EducationType, AcademicStatus, Address)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        trimmedId,
+        trimmedName,
+        dateOfBirth || null,
+        safeGender,
+        trimmedEmail,
+        phone ? phone.trim() : null,
+        classId ? parseInt(classId) : null,
+        majorId ? parseInt(majorId) : null,
+        parsedYear,
+        safeEdu,
+        safeStatus,
+        address ? address.trim() : null,
+      ]
+    );
 
     if (createAccount) {
-      const hash = await bcrypt.hash(accountPassword, 12);
-      await pool.request()
-        .input('username', sql.NVarChar(100), trimmedId)
-        .input('hash', sql.NVarChar(255), hash)
-        .input('role', sql.NVarChar(20), 'Student')
-        .input('studentId', sql.NVarChar(20), trimmedId)
-        .input('fullName', sql.NVarChar(150), trimmedName)
-        .input('email', sql.NVarChar(150), trimmedEmail)
-        .query(`
-          INSERT INTO Users (Username, PasswordHash, Role, StudentId, FullName, Email)
-          VALUES (@username, @hash, @role, @studentId, @fullName, @email)
-        `);
-      await writeAuditLog(pool, req, 'INSERT', 'Users', trimmedId, { role: 'Student', studentId: trimmedId });
+      const rounds = parseInt(process.env.BCRYPT_ROUNDS) || 10;
+      const hash = await bcrypt.hash(accountPassword, rounds);
+      await query(
+        `INSERT INTO Users (Username, PasswordHash, Role, StudentId, FullName, Email)
+         VALUES (?, ?, 'Student', ?, ?, ?)`,
+        [trimmedId, hash, trimmedId, trimmedName, trimmedEmail]
+      );
+      await writeAuditLog(req, 'INSERT', 'Users', trimmedId, { role: 'Student', studentId: trimmedId });
     }
 
-    await writeAuditLog(pool, req, 'INSERT', 'Students', trimmedId, { fullName: trimmedName, email: trimmedEmail, createAccount: Boolean(createAccount) });
+    await writeAuditLog(req, 'INSERT', 'Students', trimmedId, {
+      fullName: trimmedName,
+      email: trimmedEmail,
+      createAccount: Boolean(createAccount),
+    });
+
     return res.status(201).json({
       success: true,
       message: createAccount ? 'Thêm sinh viên và tạo tài khoản đăng nhập thành công!' : 'Thêm sinh viên thành công!',
     });
   } catch (err) {
     console.error('Lỗi thêm sinh viên:', err.message);
-    if (err.message.includes('PRIMARY KEY') || err.message.includes('UNIQUE')) {
+    if (isDuplicateError(err)) {
       return res.status(409).json({ success: false, message: 'Mã số sinh viên hoặc email đã tồn tại trong hệ thống.' });
     }
-    if (err.message.includes('FOREIGN KEY')) {
+    if (err.code === 'ER_NO_REFERENCED_ROW_2' || (err.message && err.message.includes('foreign key'))) {
       return res.status(400).json({ success: false, message: 'Lớp học hoặc ngành học được chọn không hợp lệ.' });
-    }
-    if (err.message.includes('CHECK')) {
-      return res.status(400).json({ success: false, message: 'Dữ liệu sinh viên không hợp lệ (kiểm tra email, năm nhập học, giới tính hoặc trạng thái).' });
     }
     return res.status(500).json({ success: false, message: 'Lỗi server khi thêm sinh viên.' });
   }
@@ -511,7 +444,11 @@ router.post('/students', async (req, res) => {
 // Sửa sinh viên
 router.put('/students/:id', async (req, res) => {
   const { id } = req.params;
-  const { fullName, dateOfBirth, gender, email, phone, classId, majorId, enrollmentYear, educationType, academicStatus, address, gpa } = req.body;
+  const {
+    fullName, dateOfBirth, gender, email, phone,
+    classId, majorId, enrollmentYear, educationType, academicStatus, address, gpa,
+  } = req.body;
+
   const trimmedName = fullName ? fullName.trim() : '';
   const trimmedEmail = email ? email.trim().toLowerCase() : '';
   if (!trimmedName || !trimmedEmail) {
@@ -520,161 +457,135 @@ router.put('/students/:id', async (req, res) => {
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
     return res.status(400).json({ success: false, message: 'Email sinh viên không đúng định dạng.' });
   }
-  try {
-    const pool = await getPool();
-    await pool.request()
-      .input('id', sql.NVarChar(20), id.trim())
-      .input('name', sql.NVarChar(150), trimmedName)
-      .input('dob', sql.Date, dateOfBirth || null)
-      .input('gender', sql.NVarChar(10), ['Nam', 'Nữ', 'Khác'].includes(gender) ? gender : 'Nam')
-      .input('email', sql.NVarChar(150), trimmedEmail)
-      .input('phone', sql.NVarChar(20), phone ? phone.trim() : null)
-      .input('cls', sql.Int, classId ? parseInt(classId) : null)
-      .input('maj', sql.Int, majorId ? parseInt(majorId) : null)
-      .input('year', sql.Int, enrollmentYear ? parseInt(enrollmentYear) : null)
-      .input('edu', sql.NVarChar(50), ['Chính quy', 'Liên thông', 'Vừa làm vừa học', 'Từ xa'].includes(educationType) ? educationType : null)
-      .input('status', sql.NVarChar(50), ['Đang học', 'Bảo lưu', 'Tốt nghiệp', 'Thôi học', 'Đình chỉ'].includes(academicStatus) ? academicStatus : 'Đang học')
-      .input('addr', sql.NVarChar(500), address ? address.trim() : null)
-      .input('gpa', sql.Decimal(4, 2), gpa !== undefined && gpa !== '' && gpa !== null ? parseFloat(gpa) : null)
-      .query(`
-        UPDATE Students
-        SET FullName = @name, DateOfBirth = @dob, Gender = @gender, Email = @email,
-            Phone = @phone, ClassId = @cls, MajorId = @maj,
-            EnrollmentYear = COALESCE(@year, EnrollmentYear),
-            EducationType = COALESCE(@edu, EducationType),
-            AcademicStatus = @status, Address = @addr, GPA = @gpa, UpdatedAt = SYSDATETIME()
-        WHERE StudentId = @id
-      `);
 
-    await writeAuditLog(pool, req, 'UPDATE', 'Students', id, { fullName: trimmedName, academicStatus });
+  try {
+    await query(
+      `UPDATE Students
+       SET FullName = ?, DateOfBirth = ?, Gender = ?, Email = ?,
+           Phone = ?, ClassId = ?, MajorId = ?,
+           EnrollmentYear = COALESCE(?, EnrollmentYear),
+           EducationType = COALESCE(?, EducationType),
+           AcademicStatus = ?, Address = ?, GPA = ?, UpdatedAt = NOW()
+       WHERE StudentId = ?`,
+      [
+        trimmedName,
+        dateOfBirth || null,
+        ['Nam', 'Nữ', 'Khác'].includes(gender) ? gender : 'Nam',
+        trimmedEmail,
+        phone ? phone.trim() : null,
+        classId ? parseInt(classId) : null,
+        majorId ? parseInt(majorId) : null,
+        enrollmentYear ? parseInt(enrollmentYear) : null,
+        ['Chính quy', 'Liên thông', 'Vừa làm vừa học', 'Từ xa'].includes(educationType) ? educationType : null,
+        ['Đang học', 'Bảo lưu', 'Tốt nghiệp', 'Thôi học', 'Đình chỉ'].includes(academicStatus) ? academicStatus : 'Đang học',
+        address ? address.trim() : null,
+        gpa !== undefined && gpa !== '' && gpa !== null ? parseFloat(gpa) : null,
+        id.trim(),
+      ]
+    );
+
+    await writeAuditLog(req, 'UPDATE', 'Students', id, { fullName: trimmedName, academicStatus });
     return res.json({ success: true, message: 'Cập nhật thông tin sinh viên thành công!' });
   } catch (err) {
     console.error('Lỗi cập nhật sinh viên:', err.message);
-    if (err.message.includes('UNIQUE')) {
+    if (isDuplicateError(err)) {
       return res.status(409).json({ success: false, message: 'Email đã tồn tại trong hệ thống.' });
     }
     return res.status(500).json({ success: false, message: 'Lỗi server khi cập nhật sinh viên.' });
   }
 });
 
-// Xóa sinh viên (chuyển trạng thái sang "Thôi học" hoặc xóa an toàn nếu chưa có bảng điểm liên quan)
+// Xóa sinh viên
 router.delete('/students/:id', async (req, res) => {
   const { id } = req.params;
   try {
-    const pool = await getPool();
-    // Kiểm tra xem sinh viên có bảng điểm không
-    const checkGrades = await pool.request()
-      .input('id', sql.NVarChar(20), id)
-      .query('SELECT COUNT(*) AS total FROM Diem WHERE StudentId = @id');
-
-    if (checkGrades.recordset[0]?.total > 0) {
-      // Dữ liệu đã có liên quan: Chuyển trạng thái sang "Thôi học" (Soft delete)
-      await pool.request()
-        .input('id', sql.NVarChar(20), id)
-        .query("UPDATE Students SET AcademicStatus = N'Thôi học', UpdatedAt = SYSDATETIME() WHERE StudentId = @id");
-      await writeAuditLog(pool, req, 'UPDATE', 'Students', id, { note: 'Chuyển trạng thái sang Thôi học do đã có bảng điểm' });
+    const checkGrades = await query('SELECT COUNT(*) AS total FROM Diem WHERE StudentId = ?', [id]);
+    if (Number(checkGrades[0]?.total || 0) > 0) {
+      await query("UPDATE Students SET AcademicStatus = 'Thôi học', UpdatedAt = NOW() WHERE StudentId = ?", [id]);
+      await writeAuditLog(req, 'UPDATE', 'Students', id, { note: 'Chuyển trạng thái sang Thôi học do đã có bảng điểm' });
       return res.json({ success: true, message: 'Sinh viên đã có điểm thi trong hệ thống nên đã được chuyển trạng thái sang "Thôi học".' });
     }
 
-    // Xóa liên kết user nếu có
-    await pool.request().input('id', sql.NVarChar(20), id).query('DELETE FROM Users WHERE StudentId = @id');
-    // Xóa đăng ký học phần
-    await pool.request().input('id', sql.NVarChar(20), id).query('DELETE FROM DangKyHocPhan WHERE StudentId = @id');
-    // Xóa điểm danh
-    await pool.request().input('id', sql.NVarChar(20), id).query('DELETE FROM DiemDanh WHERE StudentId = @id');
-    // Xóa sinh viên
-    await pool.request().input('id', sql.NVarChar(20), id).query('DELETE FROM Students WHERE StudentId = @id');
+    await query('DELETE FROM Users WHERE StudentId = ?', [id]);
+    await query('DELETE FROM DangKyHocPhan WHERE StudentId = ?', [id]);
+    await query('DELETE FROM DiemDanh WHERE StudentId = ?', [id]);
+    await query('DELETE FROM Students WHERE StudentId = ?', [id]);
 
-    await writeAuditLog(pool, req, 'DELETE', 'Students', id, null);
+    await writeAuditLog(req, 'DELETE', 'Students', id, null);
     return res.json({ success: true, message: 'Đã xóa sinh viên khỏi hệ thống!' });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Lỗi server khi xóa sinh viên: ' + err.message });
   }
 });
 
-// Chi tiết toàn diện sinh viên theo các Tab: Hồ sơ, Lịch học, Điểm, Lịch thi, Chuyên cần, Đăng ký HP
+// Chi tiết toàn diện sinh viên theo các Tab
 router.get('/students/:id/full-details', async (req, res) => {
   const { id } = req.params;
   try {
-    const pool = await getPool();
+    const studentRes = await query(
+      `SELECT s.*, c.ClassName, m.MajorName, f.FacultyName, f.FacultyId
+       FROM Students s
+       LEFT JOIN Classes c ON s.ClassId = c.ClassId
+       LEFT JOIN Majors m ON s.MajorId = m.MajorId
+       LEFT JOIN Faculties f ON m.FacultyId = f.FacultyId
+       WHERE s.StudentId = ?`,
+      [id]
+    );
 
-    // 1. Hồ sơ cá nhân
-    const studentRes = await pool.request()
-      .input('id', sql.NVarChar(20), id)
-      .query(`
-        SELECT s.*, c.ClassName, m.MajorName, f.FacultyName, f.FacultyId
-        FROM Students s
-        LEFT JOIN Classes c ON s.ClassId = c.ClassId
-        LEFT JOIN Majors m ON s.MajorId = m.MajorId
-        LEFT JOIN Faculties f ON m.FacultyId = f.FacultyId
-        WHERE s.StudentId = @id
-      `);
-
-    if (studentRes.recordset.length === 0) {
+    if (studentRes.length === 0) {
       return res.status(404).json({ success: false, message: 'Không tìm thấy sinh viên.' });
     }
 
-    const student = studentRes.recordset[0];
-
-    // 2. Điểm số các môn
-    const gradesRes = await pool.request()
-      .input('id', sql.NVarChar(20), id)
-      .query(`
-        SELECT d.*, hp.MaHocPhan, hp.TenHocPhan, hp.SoTinChi, lhp.MaLopHocPhan, hk.TenHocKy, hk.NamHoc
-        FROM Diem d
-        JOIN LopHocPhan lhp ON d.LopHocPhanId = lhp.LopHocPhanId
-        JOIN HocPhan hp ON lhp.HocPhanId = hp.HocPhanId
-        LEFT JOIN HocKy hk ON lhp.HocKyId = hk.HocKyId
-        WHERE d.StudentId = @id
-        ORDER BY lhp.MaLopHocPhan
-      `);
-
-    // 3. Đăng ký học phần & Lịch học suy ra
-    const scheduleRes = await pool.request()
-      .input('id', sql.NVarChar(20), id)
-      .query(`
-        SELECT dk.DangKyId, dk.TrangThai AS TrangThaiDangKy, lhp.*, hp.MaHocPhan, hp.TenHocPhan, hp.SoTinChi, hk.TenHocKy
-        FROM DangKyHocPhan dk
-        JOIN LopHocPhan lhp ON dk.LopHocPhanId = lhp.LopHocPhanId
-        JOIN HocPhan hp ON lhp.HocPhanId = hp.HocPhanId
-        LEFT JOIN HocKy hk ON lhp.HocKyId = hk.HocKyId
-        WHERE dk.StudentId = @id
-        ORDER BY lhp.ThuTrongTuan, lhp.TietBatDau
-      `);
-
-    // 4. Lịch thi
-    const examRes = await pool.request()
-      .input('id', sql.NVarChar(20), id)
-      .query(`
-        SELECT lt.*, hp.MaHocPhan, hp.TenHocPhan, hp.SoTinChi, lhp.MaLopHocPhan
-        FROM DangKyHocPhan dk
-        JOIN LopHocPhan lhp ON dk.LopHocPhanId = lhp.LopHocPhanId
-        JOIN HocPhan hp ON lhp.HocPhanId = hp.HocPhanId
-        JOIN LichThi lt ON lhp.LopHocPhanId = lt.LopHocPhanId
-        WHERE dk.StudentId = @id
-        ORDER BY lt.NgayThi, lt.CaThi
-      `);
-
-    // 5. Chuyên cần / Điểm danh
-    const attendanceRes = await pool.request()
-      .input('id', sql.NVarChar(20), id)
-      .query(`
-        SELECT dd.*, lhp.MaLopHocPhan, hp.TenHocPhan
-        FROM DiemDanh dd
-        JOIN LopHocPhan lhp ON dd.LopHocPhanId = lhp.LopHocPhanId
-        JOIN HocPhan hp ON lhp.HocPhanId = hp.HocPhanId
-        WHERE dd.StudentId = @id
-        ORDER BY dd.NgayDiemDanh DESC
-      `);
+    const [grades, schedule, exams, attendance] = await Promise.all([
+      query(
+        `SELECT d.*, hp.MaHocPhan, hp.TenHocPhan, hp.SoTinChi, lhp.MaLopHocPhan, hk.TenHocKy, hk.NamHoc
+         FROM Diem d
+         JOIN LopHocPhan lhp ON d.LopHocPhanId = lhp.LopHocPhanId
+         JOIN HocPhan hp ON lhp.HocPhanId = hp.HocPhanId
+         LEFT JOIN HocKy hk ON lhp.HocKyId = hk.HocKyId
+         WHERE d.StudentId = ?
+         ORDER BY lhp.MaLopHocPhan`,
+        [id]
+      ),
+      query(
+        `SELECT dk.DangKyId, dk.TrangThai AS TrangThaiDangKy, lhp.*, hp.MaHocPhan, hp.TenHocPhan, hp.SoTinChi, hk.TenHocKy
+         FROM DangKyHocPhan dk
+         JOIN LopHocPhan lhp ON dk.LopHocPhanId = lhp.LopHocPhanId
+         JOIN HocPhan hp ON lhp.HocPhanId = hp.HocPhanId
+         LEFT JOIN HocKy hk ON lhp.HocKyId = hk.HocKyId
+         WHERE dk.StudentId = ?
+         ORDER BY lhp.ThuTrongTuan, lhp.TietBatDau`,
+        [id]
+      ),
+      query(
+        `SELECT lt.*, hp.MaHocPhan, hp.TenHocPhan, hp.SoTinChi, lhp.MaLopHocPhan
+         FROM DangKyHocPhan dk
+         JOIN LopHocPhan lhp ON dk.LopHocPhanId = lhp.LopHocPhanId
+         JOIN HocPhan hp ON lhp.HocPhanId = hp.HocPhanId
+         JOIN LichThi lt ON lhp.LopHocPhanId = lt.LopHocPhanId
+         WHERE dk.StudentId = ?
+         ORDER BY lt.NgayThi, lt.CaThi`,
+        [id]
+      ),
+      query(
+        `SELECT dd.*, lhp.MaLopHocPhan, hp.TenHocPhan
+         FROM DiemDanh dd
+         JOIN LopHocPhan lhp ON dd.LopHocPhanId = lhp.LopHocPhanId
+         JOIN HocPhan hp ON lhp.HocPhanId = hp.HocPhanId
+         WHERE dd.StudentId = ?
+         ORDER BY dd.NgayDiemDanh DESC`,
+        [id]
+      ),
+    ]);
 
     return res.json({
       success: true,
       data: {
-        profile: student,
-        grades: gradesRes.recordset || [],
-        schedule: scheduleRes.recordset || [],
-        exams: examRes.recordset || [],
-        attendance: attendanceRes.recordset || [],
+        profile: studentRes[0],
+        grades: grades || [],
+        schedule: schedule || [],
+        exams: exams || [],
+        attendance: attendance || [],
       },
     });
   } catch (err) {
@@ -686,7 +597,6 @@ router.get('/students/:id/full-details', async (req, res) => {
 // ─────────────────────────────────────────────────────────────────────────────
 // 4. TÀI KHOẢN (ACCOUNTS MANAGEMENT)
 // ─────────────────────────────────────────────────────────────────────────────
-
 router.get('/users', async (req, res) => {
   const { search, page = 1 } = req.query;
   const pageSize = req.query.pageSize || req.query.limit || 20;
@@ -694,34 +604,34 @@ router.get('/users', async (req, res) => {
   const ps = Math.max(1, Math.min(100, parseInt(pageSize) || 20));
   const offset = (pg - 1) * ps;
 
+  const params = [];
+  let whereClause = '';
+  if (search && search.trim()) {
+    const keyword = `%${search.trim()}%`;
+    whereClause = 'WHERE (u.Username LIKE ? OR u.FullName LIKE ? OR u.Email LIKE ? OR u.StudentId LIKE ?)';
+    params.push(keyword, keyword, keyword, keyword);
+  }
+
   try {
-    const pool = await getPool();
-    const reqQuery = pool.request()
-      .input('search', sql.NVarChar(150), search ? `%${search.trim()}%` : null)
-      .input('offset', sql.Int, offset)
-      .input('pageSize', sql.Int, ps);
+    const countRes = await query(`SELECT COUNT(*) AS total FROM Users u ${whereClause}`, params);
+    const result = await query(
+      `SELECT u.UserId, u.Username, u.Role, u.StudentId, u.FullName, u.Email,
+              u.IsActive, u.LastLoginAt, u.FailedLoginCount, u.LockedUntil, u.CreatedAt,
+              CASE WHEN u.IsActive = 0 OR (u.LockedUntil IS NOT NULL AND u.LockedUntil > NOW()) THEN 1 ELSE 0 END AS IsLocked
+       FROM Users u
+       ${whereClause}
+       ORDER BY u.CreatedAt DESC
+       LIMIT ? OFFSET ?`,
+      [...params, ps, offset]
+    );
 
-    const whereClause = `
-      WHERE (@search IS NULL OR u.Username LIKE @search OR u.FullName LIKE @search OR u.Email LIKE @search OR u.StudentId LIKE @search)
-    `;
-
-    const countRes = await reqQuery.query(`SELECT COUNT(*) AS total FROM Users u ${whereClause}`);
-    const result = await reqQuery.query(`
-      SELECT u.UserId, u.Username, u.Role, u.StudentId, u.FullName, u.Email,
-             u.IsActive, u.LastLoginAt, u.FailedLoginCount, u.LockedUntil, u.CreatedAt,
-             CAST(CASE WHEN u.IsActive = 0 OR (u.LockedUntil IS NOT NULL AND u.LockedUntil > SYSDATETIME()) THEN 1 ELSE 0 END AS BIT) AS IsLocked
-      FROM Users u
-      ${whereClause}
-      ORDER BY u.CreatedAt DESC
-      OFFSET @offset ROWS FETCH NEXT @pageSize ROWS ONLY
-    `);
     return res.json({
       success: true,
-      data: result.recordset,
+      data: result,
       pagination: {
         page: pg,
         pageSize: ps,
-        totalCount: countRes.recordset[0]?.total || 0,
+        totalCount: Number(countRes[0]?.total || 0),
       },
     });
   } catch (err) {
@@ -730,7 +640,6 @@ router.get('/users', async (req, res) => {
   }
 });
 
-// Tạo tài khoản cho người dùng / sinh viên
 router.post('/users', [
   body('username').trim().notEmpty().withMessage('Tên đăng nhập không được để trống.'),
   body('password').isLength({ min: 6 }).withMessage('Mật khẩu tối thiểu 6 ký tự.'),
@@ -746,53 +655,39 @@ router.post('/users', [
   let linkedStudentId = studentId ? studentId.trim().toUpperCase() : null;
 
   try {
-    const pool = await getPool();
-    const existing = await pool.request()
-      .input('username', sql.NVarChar(100), trimmedUsername)
-      .query('SELECT UserId FROM Users WHERE Username = @username');
-
-    if (existing.recordset.length > 0) {
+    const existing = await query('SELECT UserId FROM Users WHERE Username = ?', [trimmedUsername]);
+    if (existing.length > 0) {
       return res.status(409).json({ success: false, message: 'Tên đăng nhập đã tồn tại.' });
     }
 
     if (role === 'Student') {
       if (linkedStudentId) {
-        const studentCheck = await pool.request()
-          .input('sid', sql.NVarChar(20), linkedStudentId)
-          .query('SELECT StudentId FROM Students WHERE StudentId = @sid');
-        if (studentCheck.recordset.length === 0) {
+        const studentCheck = await query('SELECT StudentId FROM Students WHERE StudentId = ?', [linkedStudentId]);
+        if (studentCheck.length === 0) {
           return res.status(400).json({
             success: false,
             message: `MSSV "${linkedStudentId}" chưa tồn tại trong danh sách sinh viên. Vui lòng thêm sinh viên trước hoặc để trống trường MSSV liên kết.`,
           });
         }
       } else {
-        // Tự động liên kết nếu tên đăng nhập trùng khớp với MSSV đã có trong bảng Students
-        const autoMatch = await pool.request()
-          .input('sid', sql.NVarChar(20), trimmedUsername.toUpperCase())
-          .query('SELECT StudentId FROM Students WHERE StudentId = @sid');
-        if (autoMatch.recordset.length > 0) {
-          linkedStudentId = autoMatch.recordset[0].StudentId;
+        const autoMatch = await query('SELECT StudentId FROM Students WHERE StudentId = ?', [trimmedUsername.toUpperCase()]);
+        if (autoMatch.length > 0) {
+          linkedStudentId = autoMatch[0].StudentId;
         }
       }
     } else {
       linkedStudentId = null;
     }
 
-    const hash = await bcrypt.hash(password, 12);
-    await pool.request()
-      .input('username', sql.NVarChar(100), trimmedUsername)
-      .input('hash', sql.NVarChar(255), hash)
-      .input('role', sql.NVarChar(20), role)
-      .input('studentId', sql.NVarChar(20), linkedStudentId)
-      .input('fullName', sql.NVarChar(150), trimmedFullName)
-      .input('email', sql.NVarChar(150), trimmedEmail)
-      .query(`
-        INSERT INTO Users (Username, PasswordHash, Role, StudentId, FullName, Email)
-        VALUES (@username, @hash, @role, @studentId, @fullName, @email)
-      `);
+    const rounds = parseInt(process.env.BCRYPT_ROUNDS) || 10;
+    const hash = await bcrypt.hash(password, rounds);
+    await query(
+      `INSERT INTO Users (Username, PasswordHash, Role, StudentId, FullName, Email)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      [trimmedUsername, hash, role, linkedStudentId, trimmedFullName, trimmedEmail]
+    );
 
-    await writeAuditLog(pool, req, 'INSERT', 'Users', trimmedUsername, { role, studentId: linkedStudentId });
+    await writeAuditLog(req, 'INSERT', 'Users', trimmedUsername, { role, studentId: linkedStudentId });
     return res.status(201).json({ success: true, message: 'Tạo tài khoản thành công!' });
   } catch (err) {
     console.error('Lỗi tạo tài khoản:', err.message);
@@ -800,7 +695,6 @@ router.post('/users', [
   }
 });
 
-// Đặt lại mật khẩu tài khoản
 router.put('/users/:id/reset-password', async (req, res) => {
   const { id } = req.params;
   const { newPassword } = req.body;
@@ -808,47 +702,36 @@ router.put('/users/:id/reset-password', async (req, res) => {
     return res.status(400).json({ success: false, message: 'Mật khẩu mới phải có tối thiểu 6 ký tự.' });
   }
   try {
-    const pool = await getPool();
-    const hash = await bcrypt.hash(newPassword, 12);
-    await pool.request()
-      .input('id', sql.Int, parseInt(id))
-      .input('hash', sql.NVarChar(255), hash)
-      .query(`
-        UPDATE Users
-        SET PasswordHash = @hash, FailedLoginCount = 0, LockedUntil = NULL, UpdatedAt = SYSDATETIME()
-        WHERE UserId = @id
-      `);
+    const rounds = parseInt(process.env.BCRYPT_ROUNDS) || 10;
+    const hash = await bcrypt.hash(newPassword, rounds);
+    await query(
+      'UPDATE Users SET PasswordHash = ?, FailedLoginCount = 0, LockedUntil = NULL, UpdatedAt = NOW() WHERE UserId = ?',
+      [hash, parseInt(id)]
+    );
 
-    await writeAuditLog(pool, req, 'UPDATE', 'Users', id, { action: 'Reset password' });
+    await writeAuditLog(req, 'UPDATE', 'Users', id, { action: 'Reset password' });
     return res.json({ success: true, message: 'Đặt lại mật khẩu thành công!' });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Lỗi server.' });
   }
 });
 
-// Khóa / Mở khóa tài khoản
 router.put('/users/:id/toggle-lock', async (req, res) => {
   const { id } = req.params;
   const { isActive } = req.body;
   try {
-    const pool = await getPool();
-    await pool.request()
-      .input('id', sql.Int, parseInt(id))
-      .input('active', sql.Bit, isActive ? 1 : 0)
-      .query(`
-        UPDATE Users
-        SET IsActive = @active, FailedLoginCount = 0, LockedUntil = NULL, UpdatedAt = SYSDATETIME()
-        WHERE UserId = @id
-      `);
+    await query(
+      'UPDATE Users SET IsActive = ?, FailedLoginCount = 0, LockedUntil = NULL, UpdatedAt = NOW() WHERE UserId = ?',
+      [isActive ? 1 : 0, parseInt(id)]
+    );
 
-    await writeAuditLog(pool, req, 'UPDATE', 'Users', id, { isActive });
+    await writeAuditLog(req, 'UPDATE', 'Users', id, { isActive });
     return res.json({ success: true, message: isActive ? 'Đã mở khóa tài khoản!' : 'Đã khóa tài khoản thành công!' });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Lỗi server.' });
   }
 });
 
-// Đổi vai trò (Admin / Staff / Student)
 router.put('/users/:id/change-role', async (req, res) => {
   const { id } = req.params;
   const { role } = req.body;
@@ -856,13 +739,8 @@ router.put('/users/:id/change-role', async (req, res) => {
     return res.status(400).json({ success: false, message: 'Vai trò chỉ có thể là Admin, Staff hoặc Student.' });
   }
   try {
-    const pool = await getPool();
-    await pool.request()
-      .input('id', sql.Int, parseInt(id))
-      .input('role', sql.NVarChar(20), role)
-      .query('UPDATE Users SET Role = @role, UpdatedAt = SYSDATETIME() WHERE UserId = @id');
-
-    await writeAuditLog(pool, req, 'UPDATE', 'Users', id, { newRole: role });
+    await query('UPDATE Users SET Role = ?, UpdatedAt = NOW() WHERE UserId = ?', [role, parseInt(id)]);
+    await writeAuditLog(req, 'UPDATE', 'Users', id, { newRole: role });
     return res.json({ success: true, message: `Đã thay đổi vai trò tài khoản thành "${role}"!` });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Lỗi server.' });
@@ -872,13 +750,10 @@ router.put('/users/:id/change-role', async (req, res) => {
 // ─────────────────────────────────────────────────────────────────────────────
 // 5. HỌC VỤ (ACADEMIC MODULES)
 // ─────────────────────────────────────────────────────────────────────────────
-
-// Học kỳ
 router.get('/semesters', async (req, res) => {
   try {
-    const pool = await getPool();
-    const resHk = await pool.request().query('SELECT * FROM HocKy ORDER BY NamHoc DESC, MaHocKy DESC');
-    return res.json({ success: true, data: resHk.recordset });
+    const rows = await query('SELECT * FROM HocKy ORDER BY NamHoc DESC, MaHocKy DESC');
+    return res.json({ success: true, data: rows });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Lỗi server.' });
   }
@@ -887,22 +762,19 @@ router.get('/semesters', async (req, res) => {
 router.put('/semesters/:id/set-current', async (req, res) => {
   const { id } = req.params;
   try {
-    const pool = await getPool();
-    await pool.request().query('UPDATE HocKy SET IsCurrent = 0');
-    await pool.request().input('id', sql.Int, parseInt(id)).query('UPDATE HocKy SET IsCurrent = 1 WHERE HocKyId = @id');
-    await writeAuditLog(pool, req, 'UPDATE', 'HocKy', id, { note: 'Đặt làm học kỳ hiện tại' });
+    await query('UPDATE HocKy SET IsCurrent = 0');
+    await query('UPDATE HocKy SET IsCurrent = 1 WHERE HocKyId = ?', [parseInt(id)]);
+    await writeAuditLog(req, 'UPDATE', 'HocKy', id, { note: 'Đặt làm học kỳ hiện tại' });
     return res.json({ success: true, message: 'Đã chuyển học kỳ hiện tại thành công!' });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Lỗi server.' });
   }
 });
 
-// Học phần (Courses)
 router.get('/courses', async (req, res) => {
   try {
-    const pool = await getPool();
-    const r = await pool.request().query('SELECT hp.*, f.FacultyName FROM HocPhan hp LEFT JOIN Faculties f ON hp.FacultyId = f.FacultyId ORDER BY hp.MaHocPhan');
-    return res.json({ success: true, data: r.recordset });
+    const rows = await query('SELECT hp.*, f.FacultyName FROM HocPhan hp LEFT JOIN Faculties f ON hp.FacultyId = f.FacultyId ORDER BY hp.MaHocPhan');
+    return res.json({ success: true, data: rows });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Lỗi server.' });
   }
@@ -914,32 +786,30 @@ router.post('/courses', async (req, res) => {
     return res.status(400).json({ success: false, message: 'Vui lòng nhập mã học phần và tên học phần.' });
   }
   try {
-    const pool = await getPool();
-    await pool.request()
-      .input('code', sql.NVarChar(20), courseCode.trim().toUpperCase())
-      .input('name', sql.NVarChar(200), courseName.trim())
-      .input('tc', sql.Int, parseInt(credits) || 3)
-      .input('facId', sql.Int, facultyId ? parseInt(facultyId) : null)
-      .input('lt', sql.Int, parseInt(theoryHours) || 30)
-      .input('th', sql.Int, parseInt(practiceHours) || 0)
-      .input('desc', sql.NVarChar(500), description || null)
-      .query(`
-        INSERT INTO HocPhan (MaHocPhan, TenHocPhan, SoTinChi, FacultyId, SoTietLyThuyet, SoTietThucHanh, MoTa)
-        VALUES (@code, @name, @tc, @facId, @lt, @th, @desc)
-      `);
-    await writeAuditLog(pool, req, 'INSERT', 'HocPhan', courseCode, { courseName });
+    await query(
+      `INSERT INTO HocPhan (MaHocPhan, TenHocPhan, SoTinChi, FacultyId, SoTietLyThuyet, SoTietThucHanh, MoTa)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      [
+        courseCode.trim().toUpperCase(),
+        courseName.trim(),
+        parseInt(credits) || 3,
+        facultyId ? parseInt(facultyId) : null,
+        parseInt(theoryHours) || 30,
+        parseInt(practiceHours) || 0,
+        description || null,
+      ]
+    );
+    await writeAuditLog(req, 'INSERT', 'HocPhan', courseCode, { courseName });
     return res.status(201).json({ success: true, message: 'Thêm học phần thành công!' });
   } catch (err) {
-    if (err.message.includes('UNIQUE')) return res.status(409).json({ success: false, message: 'Mã học phần này đã tồn tại.' });
+    if (isDuplicateError(err)) return res.status(409).json({ success: false, message: 'Mã học phần này đã tồn tại.' });
     return res.status(500).json({ success: false, message: 'Lỗi server.' });
   }
 });
 
-// Lớp học phần (Course Classes)
 router.get('/course-classes', async (req, res) => {
   try {
-    const pool = await getPool();
-    const r = await pool.request().query(`
+    const rows = await query(`
       SELECT lhp.*, hp.MaHocPhan, hp.TenHocPhan, hp.SoTinChi, hk.TenHocKy, hk.NamHoc,
              (SELECT COUNT(*) FROM DangKyHocPhan dk WHERE dk.LopHocPhanId = lhp.LopHocPhanId) AS SiSoHienTai
       FROM LopHocPhan lhp
@@ -947,7 +817,7 @@ router.get('/course-classes', async (req, res) => {
       LEFT JOIN HocKy hk ON lhp.HocKyId = hk.HocKyId
       ORDER BY lhp.MaLopHocPhan
     `);
-    return res.json({ success: true, data: r.recordset });
+    return res.json({ success: true, data: rows });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Lỗi server.' });
   }
@@ -959,52 +829,48 @@ router.post('/course-classes', async (req, res) => {
     return res.status(400).json({ success: false, message: 'Vui lòng nhập mã lớp học phần và chọn môn học.' });
   }
   try {
-    const pool = await getPool();
-    await pool.request()
-      .input('code', sql.NVarChar(50), classCode.trim().toUpperCase())
-      .input('hpId', sql.Int, parseInt(courseId))
-      .input('hkId', sql.Int, semesterId ? parseInt(semesterId) : null)
-      .input('lecturer', sql.NVarChar(150), lecturer || null)
-      .input('room', sql.NVarChar(50), room || 'B2-301')
-      .input('day', sql.Int, parseInt(dayOfWeek) || 2)
-      .input('start', sql.Int, parseInt(startPeriod) || 1)
-      .input('periods', sql.Int, parseInt(periods) || 3)
-      .input('max', sql.Int, parseInt(maxCapacity) || 60)
-      .query(`
-        INSERT INTO LopHocPhan (MaLopHocPhan, HocPhanId, HocKyId, GiangVien, PhongHoc, ThuTrongTuan, TietBatDau, SoTiet, SiSoToiDa)
-        VALUES (@code, @hpId, @hkId, @lecturer, @room, @day, @start, @periods, @max)
-      `);
-    await writeAuditLog(pool, req, 'INSERT', 'LopHocPhan', classCode, { lecturer, room });
+    await query(
+      `INSERT INTO LopHocPhan (MaLopHocPhan, HocPhanId, HocKyId, GiangVien, PhongHoc, ThuTrongTuan, TietBatDau, SoTiet, SiSoToiDa)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        classCode.trim().toUpperCase(),
+        parseInt(courseId),
+        semesterId ? parseInt(semesterId) : null,
+        lecturer || null,
+        room || 'B2-301',
+        parseInt(dayOfWeek) || 2,
+        parseInt(startPeriod) || 1,
+        parseInt(periods) || 3,
+        parseInt(maxCapacity) || 60,
+      ]
+    );
+    await writeAuditLog(req, 'INSERT', 'LopHocPhan', classCode, { lecturer, room });
     return res.status(201).json({ success: true, message: 'Tạo lớp học phần thành công!' });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Lỗi server: ' + err.message });
   }
 });
 
-// Nhập điểm (Grades - Thang 0 đến 10)
 router.get('/grades/class/:classId', async (req, res) => {
   const { classId } = req.params;
   try {
-    const pool = await getPool();
-    const r = await pool.request()
-      .input('classId', sql.Int, parseInt(classId))
-      .query(`
-        SELECT dk.StudentId, s.FullName, c.ClassName,
-               d.DiemId, d.DiemChuyenCan, d.DiemGiuaKy, d.DiemCuoiKy, d.DiemTongKet, d.DiemChu, d.KetQua
-        FROM DangKyHocPhan dk
-        JOIN Students s ON dk.StudentId = s.StudentId
-        LEFT JOIN Classes c ON s.ClassId = c.ClassId
-        LEFT JOIN Diem d ON dk.StudentId = d.StudentId AND dk.LopHocPhanId = d.LopHocPhanId
-        WHERE dk.LopHocPhanId = @classId
-        ORDER BY dk.StudentId
-      `);
-    return res.json({ success: true, data: r.recordset });
+    const rows = await query(
+      `SELECT dk.StudentId, s.FullName, c.ClassName,
+              d.DiemId, d.DiemChuyenCan, d.DiemGiuaKy, d.DiemCuoiKy, d.DiemTongKet, d.DiemChu, d.KetQua
+       FROM DangKyHocPhan dk
+       JOIN Students s ON dk.StudentId = s.StudentId
+       LEFT JOIN Classes c ON s.ClassId = c.ClassId
+       LEFT JOIN Diem d ON dk.StudentId = d.StudentId AND dk.LopHocPhanId = d.LopHocPhanId
+       WHERE dk.LopHocPhanId = ?
+       ORDER BY dk.StudentId`,
+      [parseInt(classId)]
+    );
+    return res.json({ success: true, data: rows });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Lỗi server.' });
   }
 });
 
-// Lưu điểm sinh viên (Thang 0-10, tự động tính tổng kết & điểm chữ)
 router.put('/grades/save-single', async (req, res) => {
   const { studentId, classId, chuyenCan, giuaKy, cuoiKy } = req.body;
   if (!studentId || !classId) {
@@ -1034,56 +900,34 @@ router.put('/grades/save-single', async (req, res) => {
   }
 
   try {
-    const pool = await getPool();
-    const existing = await pool.request()
-      .input('sid', sql.NVarChar(20), studentId)
-      .input('cid', sql.Int, parseInt(classId))
-      .query('SELECT DiemId FROM Diem WHERE StudentId = @sid AND LopHocPhanId = @cid');
+    const existing = await query('SELECT DiemId FROM Diem WHERE StudentId = ? AND LopHocPhanId = ?', [studentId, parseInt(classId)]);
 
-    if (existing.recordset.length > 0) {
-      await pool.request()
-        .input('sid', sql.NVarChar(20), studentId)
-        .input('cid', sql.Int, parseInt(classId))
-        .input('cc', sql.Decimal(4, 2), cc)
-        .input('gk', sql.Decimal(4, 2), gk)
-        .input('ck', sql.Decimal(4, 2), ck)
-        .input('tk', sql.Decimal(4, 2), tk)
-        .input('letter', sql.NVarChar(5), letter)
-        .input('res', sql.NVarChar(20), result)
-        .query(`
-          UPDATE Diem
-          SET DiemChuyenCan = @cc, DiemGiuaKy = @gk, DiemCuoiKy = @ck,
-              DiemTongKet = @tk, DiemChu = @letter, KetQua = @res, UpdatedAt = SYSDATETIME()
-          WHERE StudentId = @sid AND LopHocPhanId = @cid
-        `);
+    if (existing.length > 0) {
+      await query(
+        `UPDATE Diem
+         SET DiemChuyenCan = ?, DiemGiuaKy = ?, DiemCuoiKy = ?,
+             DiemTongKet = ?, DiemChu = ?, KetQua = ?, UpdatedAt = NOW()
+         WHERE StudentId = ? AND LopHocPhanId = ?`,
+        [cc, gk, ck, tk, letter, result, studentId, parseInt(classId)]
+      );
     } else {
-      await pool.request()
-        .input('sid', sql.NVarChar(20), studentId)
-        .input('cid', sql.Int, parseInt(classId))
-        .input('cc', sql.Decimal(4, 2), cc)
-        .input('gk', sql.Decimal(4, 2), gk)
-        .input('ck', sql.Decimal(4, 2), ck)
-        .input('tk', sql.Decimal(4, 2), tk)
-        .input('letter', sql.NVarChar(5), letter)
-        .input('res', sql.NVarChar(20), result)
-        .query(`
-          INSERT INTO Diem (StudentId, LopHocPhanId, DiemChuyenCan, DiemGiuaKy, DiemCuoiKy, DiemTongKet, DiemChu, KetQua)
-          VALUES (@sid, @cid, @cc, @gk, @ck, @tk, @letter, @res)
-        `);
+      await query(
+        `INSERT INTO Diem (StudentId, LopHocPhanId, DiemChuyenCan, DiemGiuaKy, DiemCuoiKy, DiemTongKet, DiemChu, KetQua)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [studentId, parseInt(classId), cc, gk, ck, tk, letter, result]
+      );
     }
 
-    await writeAuditLog(pool, req, 'UPDATE', 'Diem', studentId, { classId, tk, letter });
+    await writeAuditLog(req, 'UPDATE', 'Diem', studentId, { classId, tk, letter });
     return res.json({ success: true, message: `Đã lưu điểm cho sinh viên ${studentId} (Điểm TK: ${tk || '—'} - Điểm chữ: ${letter || '—'})!` });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Lỗi server khi lưu điểm: ' + err.message });
   }
 });
 
-// Lịch thi (Exam schedule)
 router.get('/exam-schedules', async (req, res) => {
   try {
-    const pool = await getPool();
-    const r = await pool.request().query(`
+    const rows = await query(`
       SELECT lt.*, lhp.MaLopHocPhan, hp.MaHocPhan, hp.TenHocPhan, hp.SoTinChi, hk.TenHocKy
       FROM LichThi lt
       JOIN LopHocPhan lhp ON lt.LopHocPhanId = lhp.LopHocPhanId
@@ -1091,7 +935,7 @@ router.get('/exam-schedules', async (req, res) => {
       LEFT JOIN HocKy hk ON lt.HocKyId = hk.HocKyId
       ORDER BY lt.NgayThi, lt.CaThi
     `);
-    return res.json({ success: true, data: r.recordset });
+    return res.json({ success: true, data: rows });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Lỗi server.' });
   }
@@ -1103,21 +947,21 @@ router.post('/exam-schedules', async (req, res) => {
     return res.status(400).json({ success: false, message: 'Vui lòng chọn lớp học phần và ngày thi.' });
   }
   try {
-    const pool = await getPool();
-    await pool.request()
-      .input('cid', sql.Int, parseInt(classId))
-      .input('semId', sql.Int, semesterId ? parseInt(semesterId) : null)
-      .input('date', sql.Date, examDate)
-      .input('session', sql.Int, parseInt(session) || 1)
-      .input('time', sql.NVarChar(50), examTime || '07:30 - 09:00')
-      .input('room', sql.NVarChar(50), room || 'C2-302')
-      .input('format', sql.NVarChar(100), format || 'Trắc nghiệm máy tính')
-      .input('duration', sql.Int, parseInt(duration) || 90)
-      .query(`
-        INSERT INTO LichThi (LopHocPhanId, HocKyId, NgayThi, CaThi, GioThi, PhongThi, HinhThucThi, ThoiLuongPhut)
-        VALUES (@cid, @semId, @date, @session, @time, @room, @format, @duration)
-      `);
-    await writeAuditLog(pool, req, 'INSERT', 'LichThi', classId, { examDate, room });
+    await query(
+      `INSERT INTO LichThi (LopHocPhanId, HocKyId, NgayThi, CaThi, GioThi, PhongThi, HinhThucThi, ThoiLuongPhut)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        parseInt(classId),
+        semesterId ? parseInt(semesterId) : null,
+        examDate,
+        parseInt(session) || 1,
+        examTime || '07:30 - 09:00',
+        room || 'C2-302',
+        format || 'Trắc nghiệm máy tính',
+        parseInt(duration) || 90,
+      ]
+    );
+    await writeAuditLog(req, 'INSERT', 'LichThi', classId, { examDate, room });
     return res.status(201).json({ success: true, message: 'Thêm lịch thi thành công!' });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Lỗi server.' });
@@ -1127,42 +971,45 @@ router.post('/exam-schedules', async (req, res) => {
 // ─────────────────────────────────────────────────────────────────────────────
 // 6. NHẬT KÝ THAO TÁC (AUDIT LOGS)
 // ─────────────────────────────────────────────────────────────────────────────
-
 router.get('/audit-logs', async (req, res) => {
   const { page = 1, pageSize = 20, action, search } = req.query;
-  const pg = Math.max(1, parseInt(page));
-  const ps = Math.max(1, Math.min(100, parseInt(pageSize)));
+  const pg = Math.max(1, parseInt(page) || 1);
+  const ps = Math.max(1, Math.min(100, parseInt(pageSize) || 20));
   const offset = (pg - 1) * ps;
 
+  const conditions = [];
+  const params = [];
+
+  if (action) {
+    conditions.push('Action = ?');
+    params.push(action);
+  }
+  if (search && search.trim()) {
+    const keyword = `%${search.trim()}%`;
+    conditions.push('(Username LIKE ? OR EntityName LIKE ? OR EntityId LIKE ? OR NewValues LIKE ?)');
+    params.push(keyword, keyword, keyword, keyword);
+  }
+
+  const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+
   try {
-    const pool = await getPool();
-    const reqQuery = pool.request()
-      .input('action', sql.NVarChar(50), action || null)
-      .input('search', sql.NVarChar(100), search ? `%${search.trim()}%` : null)
-      .input('offset', sql.Int, offset)
-      .input('pageSize', sql.Int, ps);
-
-    const where = `
-      WHERE (@action IS NULL OR Action = @action)
-        AND (@search IS NULL OR Username LIKE @search OR EntityName LIKE @search OR EntityId LIKE @search OR NewValues LIKE @search)
-    `;
-
-    const countRes = await reqQuery.query(`SELECT COUNT(*) AS total FROM AuditLogs ${where}`);
-    const dataRes = await reqQuery.query(`
-      SELECT LogId, UserId, Username, Action, EntityName, EntityId, NewValues, IpAddress, UserAgent, CreatedAt
-      FROM AuditLogs
-      ${where}
-      ORDER BY CreatedAt DESC
-      OFFSET @offset ROWS FETCH NEXT @pageSize ROWS ONLY
-    `);
+    const countRes = await query(`SELECT COUNT(*) AS total FROM AuditLogs ${where}`, params);
+    const dataRes = await query(
+      `SELECT LogId, UserId, Username, Action, EntityName, EntityId, NewValues, IpAddress, UserAgent, CreatedAt
+       FROM AuditLogs
+       ${where}
+       ORDER BY CreatedAt DESC
+       LIMIT ? OFFSET ?`,
+      [...params, ps, offset]
+    );
 
     return res.json({
       success: true,
-      data: dataRes.recordset,
+      data: dataRes,
       pagination: {
         page: pg,
         pageSize: ps,
-        totalCount: countRes.recordset[0]?.total || 0,
+        totalCount: Number(countRes[0]?.total || 0),
       },
     });
   } catch (err) {
