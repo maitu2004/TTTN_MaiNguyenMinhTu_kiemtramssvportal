@@ -41,7 +41,7 @@ function buildConfig() {
     };
   }
 
-  const host = process.env.DB_HOST || process.env.DB_SERVER || 'localhost';
+  const host = (process.env.DB_HOST || process.env.DB_SERVER || 'localhost').trim();
   const isLocal = host === 'localhost' || host === '127.0.0.1';
   const useSsl =
     process.env.DB_SSL === 'true' ||
@@ -51,9 +51,9 @@ function buildConfig() {
   return {
     host,
     port: parseInt(process.env.DB_PORT) || 3306,
-    user: process.env.DB_USER || 'root',
+    user: (process.env.DB_USER || 'root').trim(),
     password: process.env.DB_PASSWORD || '',
-    database: process.env.DB_DATABASE || 'StudentLookupDB',
+    database: (process.env.DB_DATABASE || 'StudentLookupDB').trim(),
     waitForConnections: true,
     connectionLimit: parseInt(process.env.DB_POOL_MAX) || 10,
     queueLimit: 0,
