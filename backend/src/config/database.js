@@ -119,13 +119,26 @@ async function query(sqlText, params = []) {
  * Kiểm tra kết nối database
  */
 async function checkConnection() {
+  const cfg = buildConfig();
   try {
     const p = await getPool();
     await p.query('SELECT 1 AS ok');
     return { ok: true, error: null };
   } catch (err) {
     console.error('❌ Lỗi kiểm tra kết nối MySQL:', err.message);
-    return { ok: false, error: err.message };
+    const u = cfg.user || '';
+    const userPreview = u.length > 8 ? `${u.slice(0, 5)}...${u.slice(-5)} (${u.length})` : `len(${u.length})`;
+    return {
+      ok: false,
+      error: err.message,
+      diag: {
+        host: cfg.host,
+        port: cfg.port,
+        database: cfg.database,
+        user: userPreview,
+        pwLen: (cfg.password || '').length,
+      },
+    };
   }
 }
 

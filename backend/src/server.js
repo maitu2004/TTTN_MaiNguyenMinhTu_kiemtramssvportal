@@ -102,7 +102,7 @@ app.get('/api/health', async (req, res) => {
     success: dbOk,
     message: dbOk ? 'Server đang hoạt động bình thường.' : 'Không thể kết nối database.',
     database: dbOk ? 'connected' : 'disconnected',
-    ...(dbOk ? {} : { detail: dbCheck?.error || 'Unknown database error' }),
+    ...(dbOk ? {} : { detail: dbCheck?.error || 'Unknown database error', diag: dbCheck?.diag }),
     environment: process.env.NODE_ENV || 'development',
     timestamp: new Date().toISOString(),
     version: '1.0.0',
